@@ -53,7 +53,7 @@ BINARY_EXTENSIONS = {
     ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".xlsm", ".pptx", ".ppt",
     ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".webp", ".gif",
 }
-_PARSE_CACHE_VERSION = "v6"
+_PARSE_CACHE_VERSION = "v7"
 _PARSE_CACHE_DIR = os.path.join("data", "cache", "parsed")
 
 
@@ -604,8 +604,30 @@ class DocumentParser:
                         table_pages_scanned += 1
 
                     combined = native_text
-                    if table_text and len(table_text) > 10:
-                        combined = f"{native_text}\n\n{table_text}".strip() if native_text else table_text
+                    if not native_text or len(native_text) < 50:
+                        combined = table_text or native_text
+                    elif table_text and len(table_text) > 10:
+                        # Avoid duplicating table content if cells are already embedded in native_text
+                        has_embedded_cells = False
+                        if page_tables:
+                            cand_cells: List[str] = []
+                            for tbl in page_tables:
+                                for h in tbl.get("headers", []):
+                                    h_clean = re.sub(r"[^a-zA-Z0-9]", "", str(h))
+                                    if len(h_clean) >= 3:
+                                        cand_cells.append(str(h).strip())
+                                for r in tbl.get("rows", []):
+                                    for c in r:
+                                        c_clean = re.sub(r"[^a-zA-Z0-9]", "", str(c))
+                                        if len(c_clean) >= 4:
+                                            cand_cells.append(str(c).strip())
+                                    if len(cand_cells) >= 6:
+                                        break
+                                if len(cand_cells) >= 6:
+                                    break
+                            has_embedded_cells = any(c.lower() in native_text.lower() for c in cand_cells if len(c) >= 3)
+                        if not has_embedded_cells:
+                            combined = f"{native_text}\n\n{table_text}".strip()
 
                     headings = self._extract_page_headings(combined)
                     compact_len = len(re.sub(r"\s+", "", native_text))

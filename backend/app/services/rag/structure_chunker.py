@@ -91,6 +91,16 @@ class StructureAwareChunker:
         current_section = "GENERAL NOTICE"
         current_clause = None
 
+        # Dynamic Structure Discovery (Phase 1)
+        structure_index = None
+        try:
+            from backend.app.services.tender_intelligence.structure_engine import structure_engine
+            structure_index = structure_engine.discover_structure(
+                pages, document_id=effective_doc_id, filename=effective_filename
+            )
+        except Exception:
+            structure_index = None
+
         seen_content_hashes: set = set()
 
         for page in pages:
@@ -100,8 +110,12 @@ class StructureAwareChunker:
             page_tables = page.get("tables") or []
             page_text = page.get("text") or ""
 
-            # Update running section/clause from page headings
-            if page_headings:
+            # Update running section/clause from verified section tree
+            sec_node = structure_index.get_section_for_page(page_num) if structure_index else None
+            if sec_node:
+                current_section = sec_node.original_section_name
+                current_clause = sec_node.clause_number
+            elif page_headings:
                 h0 = page_headings[0]
                 if h0.get("title"):
                     current_section = h0["title"]

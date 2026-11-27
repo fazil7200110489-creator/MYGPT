@@ -3,7 +3,16 @@
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
-FieldStatus = Literal["VERIFIED", "NEEDS_REVIEW", "NOT_FOUND", "AMBIGUOUS", "UNREADABLE"]
+FieldStatus = Literal[
+    "VERIFIED",
+    "NEEDS_REVIEW",
+    "NOT_FOUND",
+    "AMBIGUOUS",
+    "UNREADABLE",
+    "AUTO_CORRECTED",
+    "VERIFIED_CORRECT",
+    "CONFLICTING_EVIDENCE",
+]
 
 BASIC_INFO_FIELDS: List[str] = [
     "bid_title",
@@ -104,6 +113,11 @@ class TenderFieldEvidence(BaseModel):
     status: FieldStatus = "NOT_FOUND"
     notes: Optional[str] = None
     alternatives: List[TenderConflictAlternative] = Field(default_factory=list)
+    original_value: Optional[str] = None
+    corrected_value: Optional[str] = None
+    correction_status: Optional[str] = None
+    correction_reason: Optional[str] = None
+    root_cause: Optional[str] = None
 
 
 class TenderFileCoverage(BaseModel):
@@ -148,6 +162,8 @@ class TenderExtractionResult(BaseModel):
     fields_found_count: int = 0
     fields_not_found_count: int = 0
     fields_ambiguous_count: int = 0
+    corrections_applied: List[Dict[str, Any]] = Field(default_factory=list)
+    correction_audit_trail: List[Dict[str, Any]] = Field(default_factory=list)
     model_used: str = "Gemma-4-E2B-It-Q4_K_M"
     elapsed_seconds: float = 0.0
     cache_hit: bool = False

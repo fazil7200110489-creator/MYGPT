@@ -28,6 +28,18 @@ class PageRecord:
     extraction_method: str = "text"
     ocr_confidence: Optional[float] = None
     unreadable_reason: Optional[str] = None
+    section_id: Optional[str] = None
+    original_section_name: Optional[str] = None
+    standard_section_name: Optional[str] = None
+    clause_number: Optional[str] = None
+    headings: Optional[List[Dict[str, Any]]] = None
+    tables: Optional[List[Dict[str, Any]]] = None
+
+    def __post_init__(self) -> None:
+        if self.headings is None:
+            self.headings = []
+        if self.tables is None:
+            self.tables = []
 
     def location_label(self) -> str:
         if self.sheet_name:
@@ -112,11 +124,24 @@ def collect_page_records(documents: List[Dict[str, Any]]) -> List[PageRecord]:
                 )
             continue
 
+        # Dynamic Structure Discovery (Phase 1)
+        structure_idx = None
+        try:
+            try:
+                from app.services.tender_intelligence.structure_engine import structure_engine
+            except ImportError:
+                from backend.app.services.tender_intelligence.structure_engine import structure_engine
+            structure_idx = structure_engine.discover_structure(pages, document_id=doc_id, filename=filename)
+        except Exception as e:
+            logger.warning(f"Structure discovery failed for {filename}: {e}")
+            structure_idx = None
+
         for idx, p in enumerate(pages, start=1):
             p_num = int(p.get("page_number") or idx)
             p_text = str(p.get("text") or "")
             sheet_name = p.get("sheet_name")
             method = str(p.get("extraction_method") or ("ocr" if p.get("is_ocr") else "text"))
+            sec = structure_idx.get_section_for_page(p_num) if structure_idx else None
             records.append(
                 PageRecord(
                     filename=filename,
@@ -129,6 +154,12 @@ def collect_page_records(documents: List[Dict[str, Any]]) -> List[PageRecord]:
                     extraction_method=method,
                     ocr_confidence=p.get("ocr_confidence"),
                     unreadable_reason=p.get("unreadable_reason"),
+                    section_id=sec.section_id if sec else None,
+                    original_section_name=sec.original_section_name if sec else None,
+                    standard_section_name=sec.standard_section_name.value if sec else None,
+                    clause_number=sec.clause_number if sec else None,
+                    headings=p.get("headings") or [],
+                    tables=p.get("tables") or [],
                 )
             )
     return records

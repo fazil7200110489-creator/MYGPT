@@ -229,11 +229,20 @@ class TenderExtractor:
                 return "technical_bid_opening_date"
         if any(k in ll for k in ("pre-bid meeting", "pre bid meeting", "prebid meeting", "pre-bid conference")):
             return "prebid_meeting_date"
-        if any(k in ll for k in ("query start", "clarification start", "pre-bid clarification start", "prebid query start")):
+        if (
+            any(k in ll for k in ("query start", "clarification start", "pre-bid clarification start", "prebid query start"))
+            or (any(q in ll for q in ("query", "queries", "clarification")) and any(s in ll for s in ("start", "commence", "from")))
+        ):
             return "prebid_query_start"
-        if any(k in ll for k in ("query end", "queries end", "clarification end", "reaching wtl by", "last date of pre-bid quer", "pre-bid query closing", "queries by")):
+        if (
+            any(k in ll for k in ("query end", "queries end", "clarification end", "reaching wtl by", "last date of pre-bid quer", "pre-bid query closing", "queries by"))
+            or (any(q in ll for q in ("query", "queries", "clarification")) and any(e in ll for e in ("end", "close", "closing", "cutoff", "last date", "due date", "submission end")))
+        ):
             return "prebid_query_end"
-        if any(k in ll for k in ("pre-bid response", "prebid response", "clarification response", "replies to pre-bid")):
+        if (
+            any(k in ll for k in ("pre-bid response", "prebid response", "clarification response", "replies to pre-bid"))
+            or (any(q in ll for q in ("query", "queries", "clarification")) and any(r in ll for r in ("response", "reply", "replies")))
+        ):
             return "prebid_response_date"
         if any(k in ll for k in ("download start", "downloading", "sale start", "document sale / download start", "documents download start")) and "end" not in ll and "close" not in ll:
             return "document_download_start"
@@ -247,14 +256,14 @@ class TenderExtractor:
             return "technical_bid_opening_date"
         if any(k in ll for k in ("financial", "price", "commercial", "envelope-2", "packet-ii", "financial opening")) and ("open" in ll):
             return "financial_bid_opening_date"
-        # Submission deadline / closing date
+        # Submission deadline / closing date (exclude pre-bid query and clarification cutoff dates)
         if (
             any(k in ll for k in ("submission", "bids", "tender", "soft copy", "hard copy", "uploading", "receipt"))
             and any(k in ll for k in ("last date", "closing", "deadline", "due date", "end date", "cut-off", "cutoff", "last date & time", "last date and time"))
-            and not any(k in ll for k in ("open", "start", "commence"))
+            and not any(k in ll for k in ("open", "start", "commence", "query", "queries", "clarification", "pre-bid", "prebid"))
         ):
             return "bid_submission_end"
-        if any(k in ll for k in ("submission deadline", "closing date", "due date for submission", "last date for submission", "bid submission end", "bid submission closing")):
+        if any(k in ll for k in ("submission deadline", "closing date", "due date for submission", "last date for submission", "bid submission end", "bid submission closing")) and not any(k in ll for k in ("query", "queries", "clarification", "pre-bid", "prebid")):
             return "bid_submission_end"
         # General bid opening
         if ("open" in ll or "opening" in ll) and ("bid" in ll or "tender" in ll):
@@ -280,11 +289,16 @@ class TenderExtractor:
         if not m:
             return None
         val = re.sub(r"\s+", " ", m.group(1)).strip(" ,.;:")
-        # Validate numeric dd-mm-yyyy range to prevent tender codes like 26-27/046
+        # Validate numeric dd-mm-yyyy range to prevent tender codes like 26-27/046 and historical gazette dates
         m_num = re.match(r"^(\d{1,2})([-/.])\s*(\d{1,2})\s*\2\s*(\d{2,4})", val)
         if m_num:
             d, mo = int(m_num.group(1)), int(m_num.group(3))
+            yr = int(m_num.group(4))
+            if yr < 100:
+                yr += 2000
             if not (1 <= d <= 31 and 1 <= mo <= 12):
+                return None
+            if yr < 2018 or yr > 2040:
                 return None
         val = re.sub(r"\bat\.\s*", "at ", val, flags=re.I)
         return val
@@ -978,6 +992,23 @@ class TenderExtractor:
             cache_hit=False,
             stage_timings=stage_timings,
         )
+
+        # Adaptive Learning & Ground-Truth Self-Correction Pass
+        try:
+            from backend.app.services.adaptive_learning.adaptive_learning_service import adaptive_learning_service
+            doc_h = str(documents[0].get("file_hash") or bundle_sig) if documents else bundle_sig
+            f_name = documents[0].get("filename", "tender.pdf") if documents else "tender.pdf"
+            result, _, _ = adaptive_learning_service.process_tender_results(
+                extraction=result,
+                raw_pages=records,
+                total_pages=total_pages,
+                filename=f_name,
+                doc_hash=doc_h,
+                report=None,
+            )
+        except Exception as ale:
+            logger.warning(f"[ADAPTIVE_LEARNING] Auto-correction pass encountered warning: {ale}")
+
         self._store_cached_extraction(bundle_sig, nas_path, use_llm, result)
         return result
 

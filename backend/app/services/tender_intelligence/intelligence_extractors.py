@@ -405,56 +405,91 @@ def extract_overview_facts(
     emd_page = default_page
     emd_file = default_file
     emd_snip = ""
-    for rec in records:
-        flat_rec = _clean_text_span(rec.text)
-        m_emd = re.search(
-            r"(?:EMD Amount|Earnest Money Deposit|Bid Security|EMD)[\s.:\-=]*?(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?(?:\s*(?:Lakhs?|Lacs?|Crores?|Crs?\.?|Thousand))?(?:\s*\([^)]+\))?)",
-            flat_rec,
-            re.I,
-        )
-        if m_emd and any(c.isdigit() for c in m_emd.group(1)):
-            emd_val = f"Rs. {m_emd.group(1).strip()}" if not m_emd.group(1).strip().startswith("Rs") else m_emd.group(1).strip()
-            emd_page = rec.page_number
-            emd_file = rec.filename
-            emd_snip = _clean_text_span(m_emd.group(0))[:200]
-            break
-        # Reverse format: sum of Rs. 1,25,000/- ... deposited as Earnest Money
-        m_emd_rev = re.search(
-            r"(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?(?:\s*(?:Lakhs?|Lacs?|Crores?|Crs?\.?|Thousand))?(?:\s*\([^)]+\))?(?:\s*/-)?)(?:[^\n\r.]|\.(?=\d)){0,100}?(?:deposited as Earnest Money|towards EMD|as Earnest Money|as EMD)",
-            flat_rec,
-            re.I,
-        )
-        if m_emd_rev and any(c.isdigit() for c in m_emd_rev.group(1)):
-            v_c = re.sub(r"/-\s*$", "", m_emd_rev.group(1).strip())
-            emd_val = f"Rs. {v_c}" if not v_c.startswith("Rs") else v_c
-            emd_page = rec.page_number
-            emd_file = rec.filename
-            emd_snip = _clean_text_span(m_emd_rev.group(0))[:200]
-            break
-
-    # 6. Tender Fee
     tender_fee = "NOT FOUND"
     tender_fee_page: Optional[int] = None
-    for rec in records:
-        flat_rec = _clean_text_span(rec.text).lower()
-        if (
-            "never asks for any tender fee" in flat_rec
-            or "no tender fee" in flat_rec
-            or "tender fee is exempted" in flat_rec
-            or "tender fee: nil" in flat_rec
-        ):
-            tender_fee = "Nil / Free (No tender fee required)"
-            tender_fee_page = rec.page_number
-            break
-        m_fee = re.search(
-            r"(?:Tender Fee|Cost of Tender|Processing Fee)(?:[^\n\r₹Rs.]|\.(?=\d)){0,40}?(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?(?:\s*(?:Lakh|Thousand))?(?:\s*/-)?)",
-            rec.text,
-            re.I,
-        )
-        if m_fee and any(c.isdigit() for c in m_fee.group(1)):
-            tender_fee = f"Rs. {m_fee.group(1).strip()}"
-            tender_fee_page = rec.page_number
-            break
+    # Multi-column table scanning across candidate front pages (e.g. MP Police Page 2: Sr. No. | Name | Required EMD Rs. | Tender Fee Rs.)
+    for rec in records[:10]:
+        lines = [ln.strip() for ln in (rec.text or "").splitlines() if ln.strip()]
+        tbl_headers: Optional[List[str]] = None
+        for ln in lines:
+            if "|" in ln:
+                cells = [c.strip() for c in ln.split("|") if c.strip()]
+                if any(re.search(r"\b(?:emd|fee|cost|earnest)\b", c, re.I) for c in cells):
+                    tbl_headers = cells
+                    continue
+                if tbl_headers and len(cells) == len(tbl_headers):
+                    for h, v in zip(tbl_headers, cells):
+                        hl = h.lower()
+                        if emd_val == "NOT FOUND" and any(k in hl for k in ("emd", "earnest money", "bid security")):
+                            cm = re.search(r"(?:₹|Rs\.?|INR)\s*[\d,]+(?:\.\d+)?(?:\s*(?:Lakhs?|Lacs?|Crores?|Crs?\.?|Thousand))?(?:\s*/-)?", v, re.I)
+                            if cm:
+                                emd_val = cm.group(0).strip()
+                                emd_page = rec.page_number
+                                emd_file = rec.filename
+                                emd_snip = f"{h}: {v}"
+                        if tender_fee == "NOT FOUND" and any(k in hl for k in ("tender fee", "cost of tender", "processing fee", "document fee")):
+                            cm = re.search(r"(?:₹|Rs\.?|INR)\s*[\d,]+(?:\.\d+)?(?:\s*(?:Lakhs?|Lacs?|Crores?|Crs?\.?|Thousand))?(?:\s*/-)?", v, re.I)
+                            if cm:
+                                tender_fee = cm.group(0).strip()
+                                tender_fee_page = rec.page_number
+            else:
+                tbl_headers = None
+
+    if emd_val == "NOT FOUND":
+        for rec in records:
+            flat_rec = _clean_text_span(rec.text)
+            m_emd = re.search(
+                r"(?:EMD Amount|Earnest Money Deposit|Bid Security|EMD)[\s.:\-=]*?(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?(?:\s*(?:Lakhs?|Lacs?|Crores?|Crs?\.?|Thousand))?(?:\s*\([^)]+\))?)",
+                flat_rec,
+                re.I,
+            )
+            if m_emd and any(c.isdigit() for c in m_emd.group(1)):
+                emd_val = f"Rs. {m_emd.group(1).strip()}" if not m_emd.group(1).strip().startswith("Rs") else m_emd.group(1).strip()
+                emd_page = rec.page_number
+                emd_file = rec.filename
+                emd_snip = _clean_text_span(m_emd.group(0))[:200]
+                break
+            # Reverse format: sum of Rs. 1,25,000/- ... deposited as Earnest Money
+            m_emd_rev = re.search(
+                r"(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?(?:\s*(?:Lakhs?|Lacs?|Crores?|Crs?\.?|Thousand))?(?:\s*\([^)]+\))?(?:\s*/-)?)(?:[^\n\r.]|\.(?=\d)){0,100}?(?:deposited as Earnest Money|towards EMD|as Earnest Money|as EMD)",
+                flat_rec,
+                re.I,
+            )
+            if m_emd_rev and any(c.isdigit() for c in m_emd_rev.group(1)):
+                v_c = re.sub(r"/-\s*$", "", m_emd_rev.group(1).strip())
+                emd_val = f"Rs. {v_c}" if not v_c.startswith("Rs") else v_c
+                emd_page = rec.page_number
+                emd_file = rec.filename
+                emd_snip = _clean_text_span(m_emd_rev.group(0))[:200]
+                break
+
+    # 6. Tender Fee
+    if tender_fee == "NOT FOUND":
+        tender_fee_page: Optional[int] = None
+        for rec in records:
+            flat_rec = _clean_text_span(rec.text).lower()
+            if (
+                "never asks for any tender fee" in flat_rec
+                or "no tender fee" in flat_rec
+                or "tender fee is exempted" in flat_rec
+                or "tender fee: nil" in flat_rec
+            ):
+                tender_fee = "Nil / Free (No tender fee required)"
+                tender_fee_page = rec.page_number
+                break
+            m_fee = re.search(
+                r"(?:Tender Fee|Cost of Tender(?: documents?)?|Processing Fee)[^\n\r₹:]{0,50}?(?:[:\-–\s]+)?(?:₹|Rs\.?|INR)[^\S\r\n]*([\d,]+(?:\.\d+)?(?:\s*(?:Lakh|Thousand))?(?:\s*/-)?)",
+                rec.text,
+                re.I,
+            )
+            if m_fee and any(c.isdigit() for c in m_fee.group(1)):
+                cand_fee = m_fee.group(1).strip()
+                # Guard against table serial number '1' on adjacent line
+                if cand_fee == "1" and not re.search(r"\b(?:Rupees?|Rs\.?|₹)\s*1\b", m_fee.group(0)):
+                    continue
+                tender_fee = f"Rs. {cand_fee}" if not cand_fee.startswith("Rs") else cand_fee
+                tender_fee_page = rec.page_number
+                break
 
     # 7. Dates: Submission Deadline, Publishing Date, Opening Date, Financial Bid Opening
     deadline = "NOT FOUND"
@@ -487,8 +522,14 @@ def extract_overview_facts(
             if m_pub:
                 dm = _DATE_PATTERN.search(m_pub.group(1))
                 if dm:
-                    pub_date = dm.group(1).strip()
-                    pub_date_page = rec.page_number
+                    cand_pub = dm.group(1).strip()
+                    # Enforce date sanity: modern tenders are within 2018-2040; reject historical gazette dates (e.g. 21.12.1998)
+                    m_yr = re.search(r"\b(19\d\d|20[0-1]\d|20[2-4]\d)\b", cand_pub)
+                    if m_yr and int(m_yr.group(1)) < 2020:
+                        pass
+                    else:
+                        pub_date = cand_pub
+                        pub_date_page = rec.page_number
         if open_date == "NOT FOUND":
             m_op = re.search(r"(?:Technical Bid Opening|Opening of Technical Bid|Bid Opening Date|Envelope-1.*?Bid Opening|opening of technical bid)[\s.:\-\n]*([^\n\r]+)", rec.text, re.I)
             if m_op:
@@ -508,7 +549,10 @@ def extract_overview_facts(
     if deadline == "NOT FOUND" and anchors.get("submission_deadline") and anchors.get("submission_deadline") not in ("Not specified", "NOT_FOUND"):
         deadline = str(anchors.get("submission_deadline"))
     if pub_date == "NOT FOUND" and (anchors.get("tender_publication_date") or anchors.get("publication_date")) and (anchors.get("tender_publication_date") or anchors.get("publication_date")) not in ("Not specified", "NOT_FOUND"):
-        pub_date = str(anchors.get("tender_publication_date") or anchors.get("publication_date"))
+        cand_anchor_pub = str(anchors.get("tender_publication_date") or anchors.get("publication_date"))
+        m_yr = re.search(r"\b(19\d\d|20[0-1]\d|20[2-4]\d)\b", cand_anchor_pub)
+        if not (m_yr and int(m_yr.group(1)) < 2020):
+            pub_date = cand_anchor_pub
     if open_date == "NOT FOUND" and (anchors.get("technical_bid_opening_date") or anchors.get("bid_opening_date")) and (anchors.get("technical_bid_opening_date") or anchors.get("bid_opening_date")) not in ("Not specified", "NOT_FOUND"):
         open_date = str(anchors.get("technical_bid_opening_date") or anchors.get("bid_opening_date"))
     if emd_val == "NOT FOUND" and anchors.get("emd_value") and anchors.get("emd_value") not in ("Not specified", "NOT_FOUND"):
@@ -564,28 +608,40 @@ def extract_overview_facts(
 
         # Delivery
         if delivery_period == "NOT FOUND":
-            # Milestone completion table e.g. Page 15 of BWC (60 days supply + 7 days ATP = 67 days)
-            m_mstone = re.search(
-                r"(?:Supply,\s*Installation\s*and\s*Commissioning)[^\n\r.:]*?(?:on or before\s*)?(\d+)\s*days.*?(?:ATP|Trial run)[^\n\r.:]*?(?:minimum\s*)?(\d+)\s*days",
+            # 1. Look for explicit completion / delivery day clauses (e.g. "completed within 60+7 days", "within 60 days", "within forty five (45) days")
+            m_comp_days = re.search(
+                r"(?:supply & installation[^\n\r.:;]*?completed within|completed within|supply and delivery within|delivery within|within a period of)\s*([0-9]+(?:\s*\+\s*[0-9]+)?\s*days|\b[a-zA-Z\s\-]+(?:\(\d+\))?\s*days)",
                 txt,
-                re.I | re.DOTALL,
+                re.I,
             )
-            if m_mstone:
-                d_sup = int(m_mstone.group(1))
-                d_atp = int(m_mstone.group(2))
-                delivery_period = f"{d_sup + d_atp} Days ({d_sup} days supply & installation + {d_atp} days ATP/trial run)"
+            if m_comp_days and any(ch.isdigit() for ch in m_comp_days.group(1)):
+                d_cand = m_comp_days.group(1).strip()
+                delivery_period = f"Within {d_cand}"
                 deliv_page = rec.page_number
-                deliv_snip = _clean_text_span(m_mstone.group(0))[:200]
+                deliv_snip = _clean_text_span(m_comp_days.group(0))[:200]
             else:
-                m_del_fb = re.search(
-                    r"(?:Time for Supply of item|Delivery Schedule expected|delivery period|complete the delivery|time schedule for completion|delivery and deployment)[^\n\r.:]*?(\d+\s*(?:days?|weeks?|months?)|within\s*[\d\w\s\-]+(?:days?|weeks?|months?)|One month|Two months)",
+                # Milestone completion table e.g. Page 15 of BWC (60 days supply + 7 days ATP = 67 days)
+                m_mstone = re.search(
+                    r"(?:Supply,\s*Installation\s*and\s*Commissioning)[^\n\r.:]*?(?:on or before\s*)?(\d+)\s*days.*?(?:ATP|Trial run)[^\n\r.:]*?(?:minimum\s*)?(\d+)\s*days",
                     txt,
-                    re.I,
+                    re.I | re.DOTALL,
                 )
-                if m_del_fb:
-                    delivery_period = m_del_fb.group(1).strip()
+                if m_mstone:
+                    d_sup = int(m_mstone.group(1))
+                    d_atp = int(m_mstone.group(2))
+                    delivery_period = f"{d_sup + d_atp} Days ({d_sup} days supply & installation + {d_atp} days ATP/trial run)"
                     deliv_page = rec.page_number
-                    deliv_snip = _extract_verbatim_evidence(txt, m_del_fb.start(), m_del_fb.end())
+                    deliv_snip = _clean_text_span(m_mstone.group(0))[:200]
+                else:
+                    m_del_fb = re.search(
+                        r"(?:Time for Supply of item|Delivery Schedule expected|delivery period|complete the delivery|time schedule for completion|delivery and deployment)[^\n\r.:]*?(\d+\s*(?:days?|weeks?|months?)|within\s*[\d\w\s\-]+(?:days?|weeks?|months?)|One month|Two months)",
+                        txt,
+                        re.I,
+                    )
+                    if m_del_fb:
+                        delivery_period = m_del_fb.group(1).strip()
+                        deliv_page = rec.page_number
+                        deliv_snip = _extract_verbatim_evidence(txt, m_del_fb.start(), m_del_fb.end())
 
         # Contract Duration
         if contract_duration == "NOT FOUND":
@@ -609,15 +665,29 @@ def extract_overview_facts(
                 warr_page = rec.page_number
                 warr_snip = _extract_verbatim_evidence(txt, m_warr.start(), m_warr.end())
 
-    # 9. Location (Strict city and state mapping)
+    # 9. Location (Strict project site vs corporate office separation)
     location = "NOT FOUND"
-    m_loc = re.search(
-        r"\b(Chennai|Kolkata|Mumbai|Delhi|New Delhi|Bengaluru|Bangalore|Hyderabad|Surathkal|Mangaluru|Mangalore|Agartala|Lucknow|Patna|Bhubaneswar|Jaipur|Ahmedabad|Gandhinagar|Guwahati|Suryamaninagar)(?:[,\s\-]+(?:Tamil Nadu|West Bengal|Karnataka|Tripura|Maharashtra|Telangana|Gujarat|Delhi|Uttar Pradesh|Bihar|Odisha|Assam|\d{3}\s*\d{3}|\d{6}))?",
-        front_text,
-        re.I,
-    )
-    if m_loc:
-        location = _clean_text_span(m_loc.group(0))
+    # First: Check Scope of Work / Project Objective section records for genuine deployment / site locations
+    scope_recs = [r for r in records if getattr(r, "standard_section_name", None) == "SCOPE_OF_WORK" or getattr(r, "clause_number", "") in ("A", "B", "IV", "I")]
+    for s_rec in scope_recs:
+        # Check specific district list e.g. "Police Districts of Darjeeling, Jalpaiguri, ... and Siliguri Police Commissionerate"
+        m_dist = re.search(r"(?:Police Districts of\s+([A-Za-z\s,]+and\s+[A-Za-z\s]+Commissionerate)|across\s+([A-Za-z0-9\s,&–\-/]{10,180}?(?:Police Districts?[^\n\r.]*|Commissionerate)))", s_rec.text, re.I)
+        if m_dist:
+            location = _clean_text_span(m_dist.group(1) or m_dist.group(2))
+            break
+        m_site = re.search(r"(?:surveillance system at|installation and commissioning[^\n\r.]+?at|project location[s]?:?|site location[s]?:?|deployment at)\s+([0-9A-Za-z\s,&–\-/]{5,80}(?:Districts?|Commissionerate|Police Stations?|Campuses?|Colleges?|Centres?|Offices?))", s_rec.text, re.I)
+        if m_site:
+            location = _clean_text_span(m_site.group(1))
+            break
+
+    if location == "NOT FOUND":
+        m_loc = re.search(
+            r"\b(Chennai|Kolkata|Mumbai|Delhi|New Delhi|Bengaluru|Bangalore|Hyderabad|Surathkal|Mangaluru|Mangalore|Agartala|Lucknow|Patna|Bhubaneswar|Jaipur|Ahmedabad|Gandhinagar|Guwahati|Suryamaninagar)(?:[,\s\-]+(?:Tamil Nadu|West Bengal|Karnataka|Tripura|Maharashtra|Telangana|Gujarat|Delhi|Uttar Pradesh|Bihar|Odisha|Assam|\d{3}\s*\d{3}|\d{6}))?",
+            front_text,
+            re.I,
+        )
+        if m_loc:
+            location = _clean_text_span(m_loc.group(0))
 
     # Build Citations
     citations: List[TenderEvidenceCitation] = [
@@ -794,6 +864,261 @@ def extract_eligibility_conditions(
 
     conditions: List[EligibilityCondition] = []
     seen_categories: Set[str] = set()
+    seen_clause_keys: Set[Tuple[int, str]] = set()
+
+    # -----------------------------------------------------------------------
+    # Step 1: Dynamic Scoped Extraction from ELIGIBILITY_AND_QUALIFICATION Section
+    # -----------------------------------------------------------------------
+    elig_records = [r for r in records if getattr(r, "standard_section_name", None) == "ELIGIBILITY_AND_QUALIFICATION"]
+    if not elig_records:
+        elig_records = [
+            r for r in records
+            if any(k in r.text.lower() for k in ("bidder's eligibility criteria", "pre-qualification criteria", "qualifying requirements", "eligibility criteria"))
+            and not any(bad in r.text.lower() for bad in ("table of contents", "bill of material", "checklist for eligibility"))
+        ]
+
+    stop_all_elig = False
+    for rec in elig_records:
+        if stop_all_elig:
+            break
+        is_chk = "checklist" in (getattr(rec, "original_section_name", "") or "").lower() or "checklist for eligibility" in rec.text.lower()
+        if is_chk and conditions:
+            continue
+
+        text = rec.text
+        lines = text.splitlines()
+        first_num_seen_on_page = False
+        i = 0
+        while i < len(lines):
+            line_str = lines[i].strip()
+            if not line_str:
+                i += 1
+                continue
+
+            # Stop on post-table administrative instructions (e.g. "b) Important terms & conditions for pre-qualification")
+            if any(end_cue in line_str.lower() for end_cue in (
+                "important terms & conditions for pre-qualification",
+                "important terms and conditions for pre-qualification",
+                "stage -ii: technical bid evaluation",
+                "stage-ii: technical",
+            )):
+                stop_all_elig = True
+                break
+
+            num: Optional[int] = None
+            crit: str = ""
+            proof: str = "Documentary evidence as required by tender clause"
+
+            # 1. Match table row format e.g. | Sl.No | Pre-Qualification Criteria | Proof | or 1. | Criteria | Proof |
+            m_tbl = re.match(r"^(?:\|\s*)?(\d{1,2})\.?\s*\|\s*([^|]+)\|\s*([^|]+)", line_str)
+            if m_tbl:
+                num = int(m_tbl.group(1))
+                crit = m_tbl.group(2).strip()
+                proof = m_tbl.group(3).strip()
+                first_num_seen_on_page = True
+                i += 1
+            else:
+                # 2. Match standalone serial number on its own line: "1." or "1" (common in PyMuPDF table text)
+                m_num_standalone = re.match(r"^(\d{1,2})\.\s*$", line_str)
+                # 3. Match numbered prose line e.g. "1. The bidder must be..."
+                m_num_inline = re.match(r"^\s*(\d{1,2})\.\s+([A-Za-z][^\n\r]+)", line_str)
+                if m_num_standalone:
+                    num = int(m_num_standalone.group(1))
+                    first_num_seen_on_page = True
+                    clause_lines = []
+                    j = i + 1
+                    while j < len(lines):
+                        next_l = lines[j].strip()
+                        if not next_l:
+                            j += 1
+                            continue
+                        if (
+                            re.match(r"^\d{1,2}\.\s*$", next_l)
+                            or re.match(r"^\d{1,2}\.\s+[A-Za-z]", next_l)
+                            or "SECTION -" in next_l
+                            or "TENDER NO" in next_l
+                            or "Sl.No" in next_l
+                            or "important terms" in next_l.lower()
+                        ):
+                            break
+                        clause_lines.append(next_l)
+                        j += 1
+                    crit = " ".join(clause_lines)
+                    proof = "Documentary evidence as required by tender clause"
+                    i = j
+                elif m_num_inline:
+                    num = int(m_num_inline.group(1))
+                    first_num_seen_on_page = True
+                    rest = m_num_inline.group(2).strip()
+                    clause_lines = [rest]
+                    j = i + 1
+                    while j < len(lines):
+                        next_l = lines[j].strip()
+                        if not next_l:
+                            j += 1
+                            continue
+                        if (
+                            re.match(r"^\d{1,2}\.\s*$", next_l)
+                            or re.match(r"^\d{1,2}\.\s+[A-Za-z]", next_l)
+                            or "SECTION -" in next_l
+                            or "TENDER NO" in next_l
+                            or "Sl.No" in next_l
+                            or "important terms" in next_l.lower()
+                        ):
+                            break
+                        clause_lines.append(next_l)
+                        j += 1
+                    crit = " ".join(clause_lines)
+                    proof = "Documentary evidence as required by tender clause"
+                    i = j
+                else:
+                    if not first_num_seen_on_page and conditions:
+                        low_l = line_str.lower()
+                        if (
+                            line_str.isdigit()
+                            or "tender no" in low_l
+                            or "sl.no" in low_l
+                            or "sl. no" in low_l
+                            or "pre-qualification criteria" in low_l
+                            or "documentary proof" in low_l
+                            or "filled by the bidder" in low_l
+                            or "page. no" in low_l
+                            or "page no" in low_l
+                        ):
+                            i += 1
+                            continue
+
+                        # Cross-page continuation of previous page's last criterion
+                        cont_lines = [line_str]
+                        j = i + 1
+                        while j < len(lines):
+                            next_l = lines[j].strip()
+                            if not next_l:
+                                j += 1
+                                continue
+                            if (
+                                re.match(r"^\d{1,2}\.\s*$", next_l)
+                                or re.match(r"^\d{1,2}\.\s+[A-Za-z]", next_l)
+                                or re.match(r"^(?:\|\s*)?\d{1,2}\.?\s*\|", next_l)
+                                or "SECTION -" in next_l
+                                or "TENDER NO" in next_l
+                                or "Sl.No" in next_l
+                                or "important terms" in next_l.lower()
+                            ):
+                                break
+                            cont_lines.append(next_l)
+                            j += 1
+
+                        cont_text = " ".join(cont_lines)
+                        last_c = conditions[-1]
+                        last_c.department_requirement = (last_c.department_requirement + " " + cont_text).strip()
+                        last_c.verbatim_evidence = (last_c.verbatim_evidence + " " + cont_text)[:400].strip()
+                        first_num_seen_on_page = True
+                        i = j
+                        continue
+                    else:
+                        i += 1
+                        continue
+
+            if not crit or len(crit) < 8:
+                continue
+
+            clause_key = (num, crit[:30].lower())
+            if clause_key in seen_clause_keys:
+                continue
+            seen_clause_keys.add(clause_key)
+
+            crit_low = crit.lower()
+            cat_name = "Pre-Qualification Criterion"
+            entity_role = "Main Bidder"
+            if any(k in crit_low for k in ("company registered", "incorporat", "proprietor", "partnership", "legal entity")):
+                cat_name = "Company Registration & Legal Entity"
+            elif any(k in crit_low for k in ("system integrator", "si in")):
+                cat_name = "System Integrator (SI) Domain Experience"
+            elif any(k in crit_low for k in ("operating for the last", "continuous business")):
+                cat_name = "Continuous Business Experience"
+            elif any(k in crit_low for k in ("branch office", "service centre", "service center", "local office", "chennai")):
+                cat_name = "Local Presence & Service Infrastructure"
+            elif any(k in crit_low for k in ("profit", "net worth", "profit-making")):
+                cat_name = "Financial Standing & Net Worth (Profit-Making Condition)"
+            elif any(k in crit_low for k in ("gst", "pan", "trade license", "taxpaying")):
+                cat_name = "Statutory Registrations (GST & PAN)"
+            elif any(k in crit_low for k in ("support service", "call booking", "escalation matrix")):
+                cat_name = "Customer Support & Escalation Matrix"
+            elif any(k in crit_low for k in ("similar nature", "similar work", "similar project", "similar equipment", "work order", "have executed", "single bodyworn", "two bodyworn", "1.00 crore", "75 lakhs")):
+                cat_name = "Past Work Experience (Value Thresholds)"
+            elif "turnover" in crit_low:
+                cat_name = "Annual Turnover"
+            elif "iso" in crit_low:
+                cat_name = "Quality Certification (ISO)"
+            elif any(k in crit_low for k in ("maf", "manufacturer authorization", "manufacturers authentication")):
+                cat_name = "OEM Authorization (MAF)"
+                entity_role = "OEM / Manufacturer"
+                oem_auth_mandatory = True
+            elif "technical compliance" in crit_low:
+                cat_name = "Technical Compliance"
+            elif "bid form" in crit_low:
+                cat_name = "Bid Submission Form"
+            elif "nit declaration" in crit_low:
+                cat_name = "Acceptance of Tender Conditions (NIT)"
+            elif any(k in crit_low for k in ("blacklist", "ineligibility")):
+                cat_name = "Non-Blacklisting Undertaking"
+            elif any(k in crit_low for k in ("bank comfort", "solvency")):
+                cat_name = "Financial Solvency / Bank Comfort"
+            elif "consortium" in crit_low:
+                cat_name = "Consortium & Joint Venture Rules"
+            elif any(k in crit_low for k in ("year of 2026", "2026/2027", "manufactured")):
+                cat_name = "Device Manufacturing Vintage & EOL"
+            elif any(k in crit_low for k in ("gfr", "land border", "144(xi)")):
+                cat_name = "GFR Rule 144(xi) Border Sharing Compliance"
+
+            # Bind Turnover
+            if cat_name == "Annual Turnover" and main_bidder_turnover == "NOT FOUND":
+                m_to = re.search(r"(?:₹|Rs\.?|INR)?\s*[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?)", crit, re.I)
+                val_to = f"Minimum {m_to.group(0).strip()}" if m_to else crit
+                main_bidder_turnover = val_to
+                avg_turnover = val_to
+                turnover_page = rec.page_number
+                fin_eligibility_page = rec.page_number
+                turnover_breakdown.append({
+                    "entity": "Main Bidder",
+                    "requirement": val_to,
+                    "turnover_type": "Average Annual Turnover",
+                    "source_page": rec.page_number,
+                    "source_file": rec.filename,
+                })
+
+            # Bind Past Experience
+            if cat_name.startswith("Past Work Experience"):
+                if similar_experience == "NOT FOUND":
+                    similar_experience = crit
+                    similar_work_page = rec.page_number
+                elif any(k in crit.lower() for k in ("crore", "lakh", "similar")):
+                    similar_experience = f"{similar_experience} OR {crit}"
+
+            # Bind Consortium
+            if cat_name == "Consortium & Joint Venture Rules" and consortium_status == "NOT FOUND":
+                m_c_proof = re.search(r"(?:consortium is not allowed|not allowed|permitted)", f"{crit} {proof}", re.I)
+                consortium_status = f"Not Allowed ({m_c_proof.group(0).strip()})" if m_c_proof and "not" in m_c_proof.group(0).lower() else (m_c_proof.group(0).strip() if m_c_proof else crit)
+
+            seen_categories.add(cat_name)
+            conditions.append(
+                EligibilityCondition(
+                    category=cat_name,
+                    entity_role=entity_role,
+                    department_requirement=crit,
+                    clause_heading=f"Clause {num}" if not line_str.startswith("|") else f"Criterion {num}",
+                    verbatim_evidence=crit[:350],
+                    is_mandatory=True,
+                    supporting_document_required=proof[:250],
+                    disqualification_effect="Disqualification in Pre-Qualification stage",
+                    source_page=rec.page_number,
+                    source_file=rec.filename,
+                    document_id=rec.document_id,
+                )
+            )
+
+    has_structured_pq = len(conditions) >= 8
 
     for rec in records:
         text = rec.text
@@ -817,7 +1142,7 @@ def extract_eligibility_conditions(
                     "source_page": rec.page_number,
                     "source_file": rec.filename,
                 })
-                if "CSP Turnover" not in seen_categories:
+                if not has_structured_pq and "CSP Turnover" not in seen_categories:
                     seen_categories.add("CSP Turnover")
                     conditions.append(
                         EligibilityCondition(
@@ -852,7 +1177,7 @@ def extract_eligibility_conditions(
                     "source_page": rec.page_number,
                     "source_file": rec.filename,
                 })
-                if "Turnover" not in seen_categories:
+                if not has_structured_pq and "Turnover" not in seen_categories:
                     seen_categories.add("Turnover")
                     conditions.append(
                         EligibilityCondition(
@@ -884,7 +1209,7 @@ def extract_eligibility_conditions(
                     "source_page": rec.page_number,
                     "source_file": rec.filename,
                 })
-                if "Turnover" not in seen_categories:
+                if not has_structured_pq and "Turnover" not in seen_categories:
                     seen_categories.add("Turnover")
                     conditions.append(
                         EligibilityCondition(
@@ -922,7 +1247,7 @@ def extract_eligibility_conditions(
                         "source_page": rec.page_number,
                         "source_file": rec.filename,
                     })
-                    if "Turnover" not in seen_categories:
+                    if not has_structured_pq and "Turnover" not in seen_categories:
                         seen_categories.add("Turnover")
                         conditions.append(
                             EligibilityCondition(
@@ -941,7 +1266,7 @@ def extract_eligibility_conditions(
                         )
 
         # 3. Continuous Business Experience
-        if "Business Experience" not in seen_categories and any(k in text_lower for k in ["business", "incorporat"]):
+        if not has_structured_pq and "Business Experience" not in seen_categories and any(k in text_lower for k in ["business", "incorporat"]):
             m_biz = re.search(
                 r"(?:continuous business for (?:minimum|at least)?\s*\d+\s*years?|minimum\s*(?:of)?\s*\d+\s*years?\s*(?:of)?\s*continuous business(?: experience)?|in (?:continuous )?business for (?:minimum|at least)?\s*\d+\s*years?)[^\n\r.]*",
                 flat_text,
@@ -977,7 +1302,7 @@ def extract_eligibility_conditions(
             if tier_matches and len(tier_matches) >= 2:
                 similar_experience = " OR\n".join([_clean_text_span(m) for m in tier_matches])
                 similar_work_page = rec.page_number
-                if "Experience" not in seen_categories:
+                if not has_structured_pq and "Experience" not in seen_categories:
                     seen_categories.add("Experience")
                     conditions.append(
                         EligibilityCondition(
@@ -1004,7 +1329,7 @@ def extract_eligibility_conditions(
                 if m_disj:
                     similar_experience = m_disj.group(1).strip()
                     similar_work_page = rec.page_number
-                    if "Experience" not in seen_categories:
+                    if not has_structured_pq and "Experience" not in seen_categories:
                         seen_categories.add("Experience")
                         conditions.append(
                             EligibilityCondition(
@@ -1030,7 +1355,7 @@ def extract_eligibility_conditions(
                     if m_exp:
                         similar_experience = m_exp.group(0).strip()
                         similar_work_page = rec.page_number
-                        if "Experience" not in seen_categories:
+                        if not has_structured_pq and "Experience" not in seen_categories:
                             seen_categories.add("Experience")
                             conditions.append(
                                 EligibilityCondition(
@@ -1050,17 +1375,18 @@ def extract_eligibility_conditions(
 
         # 4. Consortium / Joint Venture Rules
         if consortium_status == "NOT FOUND" and ("consortium" in text_lower or "joint venture" in text_lower):
-            m_jv = re.search(r"(?:consortium is not allowed|consortium[^\n\r.]*?not allowed|joint venture[^\n\r.]*?not permitted|consortium permitted)", flat_text, re.I)
+            m_jv = re.search(r"(?:no\s+(?:consortium|joint\s+venture)[^\n\r.]*|neither\s+(?:consortium|joint\s+venture)[^\n\r.]*|(?:consortium|joint\s+venture)\s+(?:is\s+)?not\s+(?:allowed|permitted)[^\n\r.]*|consortium\s+(?:is\s+)?permitted)", flat_text, re.I)
             if m_jv:
-                consortium_status = m_jv.group(0).strip()
-                if "Consortium" not in seen_categories:
+                raw_jv = m_jv.group(0).strip()
+                consortium_status = f"Not Allowed ({raw_jv})" if any(w in raw_jv.lower() for w in ("not", "no", "neither")) else raw_jv
+                if not has_structured_pq and "Consortium" not in seen_categories:
                     seen_categories.add("Consortium")
                     conditions.append(
                         EligibilityCondition(
                             category="Consortium / Joint Venture",
                             entity_role="Main Bidder",
                             department_requirement=consortium_status,
-                            clause_heading=_extract_clause_heading(text, m_jv.start()),
+                            clause_heading="Consortium / Joint Venture Rules",
                             verbatim_evidence=_extract_verbatim_evidence(text, m_jv.start(), m_jv.end()),
                             is_mandatory=True,
                             supporting_document_required="Self-declaration for participating as sole bidder",
@@ -1071,8 +1397,22 @@ def extract_eligibility_conditions(
                         )
                     )
 
+        # 4b. OEM Turnover (e.g. Page 68 of WEBEL: CCTV OEM Average Annual Turnover not less than Rs. 500 Crores)
+        if oem_turnover == "NOT FOUND" and ("oem" in text_lower and "turnover" in text_lower):
+            m_oem_to = re.search(r"(?:Original\s+Equipment\s+Manufacturer\s*\(OEM\)[^\n\r.]+?Turnover[^\n\r.]+?Rs\.?\s*[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?)|OEM[^\n\r.]+?Turnover[^\n\r.]+?(?:₹|Rs\.?|INR)?\s*[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?)|Turnover[^\n\r.]+?(?:₹|Rs\.?|INR)?\s*[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?)[^\n\r.]*?OEM)", flat_text, re.I)
+            if m_oem_to:
+                oem_val = m_oem_to.group(0).strip()
+                oem_turnover = oem_val
+                turnover_breakdown.append({
+                    "entity": "OEM / Manufacturer",
+                    "requirement": oem_val,
+                    "turnover_type": "OEM Average Turnover",
+                    "source_page": rec.page_number,
+                    "source_file": rec.filename,
+                })
+
         # 5. OEM Mandate & MAF
-        if ("oem authorization" in text_lower or "manufacturer authorization" in text_lower or "maf" in text_lower or "warranty...should be from the oem" in text_lower):
+        if not has_structured_pq and ("oem authorization" in text_lower or "manufacturer authorization" in text_lower or "maf" in text_lower or "warranty...should be from the oem" in text_lower):
             oem_auth_mandatory = True
             if "OEM Authorization" not in seen_categories:
                 seen_categories.add("OEM Authorization")
@@ -1094,7 +1434,7 @@ def extract_eligibility_conditions(
                 )
 
         # 6. Statutory: GST and PAN
-        if ("gst" in text_lower or "pan" in text_lower) and "Statutory" not in seen_categories:
+        if not has_structured_pq and ("gst" in text_lower or "pan" in text_lower) and "Statutory" not in seen_categories:
             seen_categories.add("Statutory")
             conditions.append(
                 EligibilityCondition(
@@ -1218,6 +1558,14 @@ def extract_technical_specifications(
             return True
         return False
 
+    def _is_distribution_table(tbl_lines: List[str]) -> bool:
+        """Classifies whether a table is a geographic or consignee distribution breakdown rather than equipment specs."""
+        tbl_text = " ".join(tbl_lines).lower()
+        return any(k in tbl_text for k in (
+            "district wise distribution", "distribution at rhq", "district name",
+            "consignee wise", "delivery locations", "zone wise distribution", "location wise distribution"
+        ))
+
     # Discover explicitly mandated brands (e.g. "Approved Makes: Cisco, HP")
     # Strictly exclude operating systems ("Windows", "Linux"), processors ("Intel"), or generic keywords
     for rec in records:
@@ -1263,71 +1611,160 @@ def extract_technical_specifications(
         else:
             return "Deliverables"
 
-    # Handler for Section I TOTAL UN-PRICE BILL OF MATERIAL (Items 1 to 34 for WTL or similar pipe tables)
-    boq_records = [r for r in records if r.page_number in (37, 38)]
-    if boq_records and any("TOTAL UN-PRICE BILL OF MATERIAL" in r.text or "SECTION - I" in r.text or "SECTION – I" in r.text for r in boq_records):
+    # 1. PARSE STRUCTURED BOQ ITEMS DYNAMICALLY FROM BILL_OF_QUANTITIES_BOQ SECTIONS
+    boq_records = [
+        r for r in records
+        if getattr(r, "standard_section_name", None) == "BILL_OF_QUANTITIES_BOQ"
+        or any(k in r.text.lower() for k in ("total un-price bill of material", "bill of materials for the project", "bill of quantities"))
+        or (any(h in r.text.lower() for h in ("item / description", "item/description")) and "qty" in r.text.lower() and r.page_number <= 5)
+    ]
+    parsed_boq_pages: Set[int] = set()
+
+    if boq_records:
         parsed_boq_pages = {b.page_number for b in boq_records}
+        seen_item_numbers: Set[int] = set()
         for b_rec in boq_records:
+            # If a master consolidated BOQ was already processed, skip district/location breakdown sub-tables
+            if any(k in b_rec.text.lower() for k in ("commissionrate wise", "commissionerate wise", "district &", "district wise", "district-wise", "location wise", "consignee wise")) and len(seen_item_numbers) >= 20:
+                continue
+
+            candidate_rows: List[List[str]] = []
+
+            # A. Structured table rows from DocumentParser
+            if getattr(b_rec, "tables", None):
+                for tbl in b_rec.tables:
+                    for r in tbl.get("rows", []):
+                        clean_r = [c.strip() for c in r if c and c.strip()]
+                        if clean_r:
+                            candidate_rows.append(clean_r)
+
+            # B. Markdown pipe lines from text
             lines = b_rec.text.split("\n")
             tbl_lines = [l for l in lines if "|" in l and not l.strip().startswith("[Table")]
             for l in tbl_lines:
                 cells = [c.strip() for c in l.split("|") if c.strip()]
-                if len(cells) >= 3 and cells[0].isdigit() and 1 <= int(cells[0]) <= 34:
-                    item_no = int(cells[0])
+                if cells:
+                    candidate_rows.append(cells)
+
+            # C. Parse candidate rows
+            for cells in candidate_rows:
+                clean_no = re.sub(r"[^0-9]", "", cells[0]) if cells else ""
+                if len(cells) >= 3 and clean_no.isdigit() and 1 <= int(clean_no) <= 150:
+                    item_no = int(clean_no)
                     desc_full = cells[1]
-                    uom_val = cells[2] if len(cells) >= 4 else "Each Site"
-                    qty_val = cells[3] if len(cells) >= 4 else cells[2]
 
-                    subsys_cat = "CCTV & ANPR Surveillance System"
-                    if item_no in (1, 2, 3):
-                        subsys_cat = "Surveillance Camera & Infrastructure"
-                    elif item_no in (4, 5, 6):
-                        subsys_cat = "ANPR Camera & Poles"
-                    elif 7 <= item_no <= 22:
-                        subsys_cat = "Active & Passive Network / Recording / Power Infrastructure"
-                    elif 23 <= item_no <= 32:
-                        subsys_cat = "District & Commissionerate Implementation (3 Yrs Warranty)"
-                    elif item_no == 33:
-                        subsys_cat = "Body Worn Cameras (1 Year Warranty)"
-                    elif item_no == 34:
-                        subsys_cat = "Night Vision Binoculars (1 Year Warranty)"
+                    # Filter out non-equipment rows (e.g. table headers or totals)
+                    if any(bad in desc_full.lower() for bad in ("description", "particulars", "total price", "grand total", "gst")):
+                        continue
 
-                    if subsys_cat not in detected_subsystems:
-                        detected_subsystems.append(subsys_cat)
+                    # If item_no is already seen in a prior master table (e.g. WEBEL Master BOQ on P37-38 vs District breakdowns on P39-56), skip duplicates
+                    if item_no in seen_item_numbers:
+                        continue
+                    seen_item_numbers.add(item_no)
 
-                    norm_key = f"boq_item_{item_no}"
-                    if norm_key not in seen_params:
-                        seen_params.add(norm_key)
-                        tech_items.append(
-                            TechnicalSpecificationItem(
-                                item_name=f"BOQ Item {item_no}: {desc_full}",
-                                required_quantity=qty_val if qty_val else None,
-                                unit_of_measurement=uom_val if uom_val else None,
-                                technical_specifications=desc_full,
-                                subsystem_or_category=subsys_cat,
-                                clause_heading=f"Section I: Total Un-Price BOQ (Page {b_rec.page_number})",
-                                table_source=f"{b_rec.filename} | Page {b_rec.page_number} | BOQ Item {item_no}",
-                                table_columns=["Item No", "Item Description", "UoM", "Qty"],
-                                table_row_data={"Item No": str(item_no), "Description": desc_full, "UoM": uom_val, "Qty": qty_val},
-                                verbatim_evidence=f"Item {item_no}: {desc_full} | UoM: {uom_val} | Qty: {qty_val}",
-                                minimum_performance="As per Section R Technical Specifications",
-                                mandatory_standards="Adherence to prescribed tender BOQ schedule",
-                                source_page=b_rec.page_number,
-                                source_file=b_rec.filename,
-                                document_id=b_rec.document_id,
-                            )
+                    if len(cells) >= 4 and any(c.isdigit() for c in cells[3]):
+                        uom_val = cells[2]
+                        qty_val = cells[3]
+                    elif len(cells) >= 3 and any(c.isdigit() for c in cells[2]):
+                        qty_val = cells[2]
+                        uom_val = "Units"
+                    else:
+                        qty_val = cells[-1]
+                        uom_val = cells[-2] if len(cells) >= 4 else "Units"
+
+                    wp_cat = _classify_work_package(desc_full)
+                    if wp_cat not in detected_subsystems:
+                        detected_subsystems.append(wp_cat)
+
+                    qty_display = f"{qty_val} {uom_val}".strip() if uom_val and uom_val != "Units" else str(qty_val)
+                    tech_items.append(
+                        TechnicalSpecificationItem(
+                            item_name=f"BOQ Item {item_no}: {desc_full}",
+                            required_quantity=qty_display,
+                            unit_of_measurement=uom_val if uom_val else None,
+                            technical_specifications=desc_full,
+                            subsystem_or_category="Bill of Quantities (BOQ)",
+                            clause_heading=f"Section BOQ (Page {b_rec.page_number})",
+                            table_source=f"{b_rec.filename} | Page {b_rec.page_number} | BOQ Item {item_no}",
+                            table_columns=["Item No", "Item Description", "Qty", "UoM"],
+                            table_row_data={"Item No": str(item_no), "Description": desc_full, "UoM": uom_val, "Qty": qty_val, "category": wp_cat},
+                            verbatim_evidence=f"Item {item_no}: {desc_full} | Quantity: {qty_display}",
+                            minimum_performance="As per Technical Specification Schedule",
+                            mandatory_standards="Adherence to prescribed tender BOQ schedule",
+                            source_page=b_rec.page_number,
+                            source_file=b_rec.filename,
+                            document_id=b_rec.document_id,
                         )
-                        compliance_items.append(
-                            ComplianceMatrixItem(
-                                item=f"BOQ Item {item_no}",
-                                tender_requirement=desc_full,
-                                mandatory_specification=f"Quantity: {qty_val} {uom_val}. Compliance with Section R specifications required.",
-                                tender_reference=f"{b_rec.filename} | Page {b_rec.page_number}",
-                                compliance_assessment=ComplianceStatus.CLEARLY_SPECIFIED.value,
-                                remarks="Must match tender BOQ item schedule and OEM datasheets",
-                                document_id=b_rec.document_id,
-                            )
+                    )
+                    compliance_items.append(
+                        ComplianceMatrixItem(
+                            item=f"BOQ Item {item_no}",
+                            tender_requirement=desc_full,
+                            mandatory_specification=f"Quantity: {qty_display}. Compliance with technical specifications required.",
+                            tender_reference=f"{b_rec.filename} | Page {b_rec.page_number}",
+                            compliance_assessment=ComplianceStatus.CLEARLY_SPECIFIED.value,
+                            remarks="Must match tender BOQ item schedule and OEM datasheets",
+                            document_id=b_rec.document_id,
                         )
+                    )
+
+            # D. Also scan text for item numbers not yet captured (e.g. Item 25 split at page header)
+            for idx_l, line_s in enumerate(lines):
+                m_it_num = re.match(r"^\s*(\d{1,2})\s*$", line_s.strip())
+                if m_it_num:
+                    cand_num = int(m_it_num.group(1))
+                    if cand_num not in seen_item_numbers and 1 <= cand_num <= 100:
+                        desc_parts = []
+                        k = idx_l + 1
+                        cand_qty = "1"
+                        cand_uom = "Units"
+                        while k < len(lines):
+                            nxt = lines[k].strip()
+                            if not nxt:
+                                k += 1
+                                continue
+                            if re.match(r"^\d{1,2}\s*$", nxt) and int(nxt) != cand_num:
+                                break
+                            if any(nxt.lower().startswith(u) for u in ("each", "nos", "pcs", "units", "site", "km", "mtr", "lot")):
+                                cand_uom = nxt
+                                if k + 1 < len(lines) and lines[k+1].strip().isdigit():
+                                    cand_qty = lines[k+1].strip()
+                                    k += 2
+                                    break
+                                else:
+                                    k += 1
+                            elif nxt.isdigit() and desc_parts:
+                                cand_qty = nxt
+                                k += 1
+                                break
+                            else:
+                                desc_parts.append(nxt)
+                                k += 1
+                        if desc_parts:
+                            desc_full = " ".join(desc_parts)
+                            if not any(bad in desc_full.lower() for bad in ("description", "particulars", "tender no", "wtl/")):
+                                seen_item_numbers.add(cand_num)
+                                wp_cat = _classify_work_package(desc_full)
+                                qty_display = f"{cand_qty} {cand_uom}".strip() if cand_uom != "Units" else str(cand_qty)
+                                tech_items.append(
+                                    TechnicalSpecificationItem(
+                                        item_name=f"BOQ Item {cand_num}: {desc_full}",
+                                        required_quantity=qty_display,
+                                        unit_of_measurement=cand_uom if cand_uom else None,
+                                        technical_specifications=desc_full,
+                                        subsystem_or_category="Bill of Quantities (BOQ)",
+                                        clause_heading=f"Section BOQ (Page {b_rec.page_number})",
+                                        table_source=f"{b_rec.filename} | Page {b_rec.page_number} | BOQ Item {cand_num}",
+                                        table_columns=["Item No", "Item Description", "Qty", "UoM"],
+                                        table_row_data={"Item No": str(cand_num), "Description": desc_full, "UoM": cand_uom, "Qty": cand_qty, "category": wp_cat},
+                                        verbatim_evidence=f"Item {cand_num}: {desc_full} | Quantity: {qty_display}",
+                                        minimum_performance="As per Technical Specification Schedule",
+                                        mandatory_standards="Adherence to prescribed tender BOQ schedule",
+                                        source_page=b_rec.page_number,
+                                        source_file=b_rec.filename,
+                                        document_id=b_rec.document_id,
+                                    )
+                                )
 
     # Universal Line-Item & Tabular BOQ Parser for All Tenders (e.g. Singappen BWC or other public tenders)
     boq_line_pat = re.compile(
@@ -1365,7 +1802,12 @@ def extract_technical_specifications(
                 continue
 
             parsed_boq_pages.add(b_rec.page_number)
-            for m in boq_line_pat.finditer(b_text):
+            boq_text_scope = re.split(
+                r"\b(?:District\s+wise\s+distribution|Consignee\s+wise\s+distribution|Zone\s+wise\s+distribution|Distribution\s+at\s+RHQ|Delivery\s+Locations?)\b",
+                b_text,
+                flags=re.I,
+            )[0]
+            for m in boq_line_pat.finditer(boq_text_scope):
                 num = int(m.group(1))
                 desc = _clean_text_span(m.group(2))
                 qty = m.group(3)
@@ -1437,6 +1879,19 @@ def extract_technical_specifications(
         text = rec.text
         text_lower = text.lower()
 
+        # Skip administrative, contractual, and eligibility sections from tech specs scanning
+        sec_name = getattr(rec, "standard_section_name", None)
+        if sec_name in (
+            "BID_SUBMISSION_AND_SCHEDULE",
+            "CONTRACTUAL_AND_LEGAL_TERMS",
+            "COMMERCIAL_AND_FINANCIAL_TERMS",
+            "FORMS_TEMPLATES_AND_DECLARATIONS",
+            "SERVICE_LEVEL_AGREEMENTS_AND_WARRANTY",
+            "ELIGIBILITY_AND_QUALIFICATION",
+            "BASIC_INFORMATION_AND_NOTICE",
+        ):
+            continue
+
         # Update current subsystem if an equipment or schedule heading appears on this page
         for m_sub in subsystem_pattern.finditer(text):
             cand_sub = _clean_text_span(m_sub.group(0))
@@ -1478,8 +1933,8 @@ def extract_technical_specifications(
                 table_blocks.append((curr_t_idx, curr_t_lines))
 
             for table_idx, tbl_lines in table_blocks:
-                # Semantic Table Zoning: Is this table an administrative / milestone / notice schedule?
-                if _is_administrative_table(tbl_lines):
+                # Semantic Table Zoning: Is this table an administrative / milestone / notice schedule, or distribution breakdown?
+                if _is_administrative_table(tbl_lines) or _is_distribution_table(tbl_lines):
                     continue
 
                 structured_tables_count += 1
@@ -1684,28 +2139,49 @@ def extract_technical_specifications(
                             if is_inherited:
                                 clause_label += " [Inherited Table Header]"
 
-                            tech_items.append(
-                                TechnicalSpecificationItem(
-                                    item_name=param_name,
-                                    item_number=item_number_val,
-                                    required_quantity=item_qty,
-                                    unit_of_measurement=item_unit,
-                                    technical_specifications=spec_val,
-                                    subsystem_or_category=eff_subsystem,
-                                    clause_heading=clause_label,
-                                    table_source=f"{rec.filename} | Page {rec.page_number} | Table {table_idx}",
-                                    table_columns=headers,
-                                    table_row_data=row_dict,
-                                    is_inherited_header=is_inherited,
-                                    raw_table_row=line.strip(),
-                                    verbatim_evidence=f"{param_name}: {spec_val[:120]}",
-                                    minimum_performance="Enterprise Grade / Conforming to specifications",
-                                    mandatory_standards="Adherence to prescribed tender parameters",
-                                    source_page=rec.page_number,
-                                    source_file=rec.filename,
-                                    document_id=rec.document_id,
+                            # If official BOQ items are already present, do not inflate tech_items with every parameter row
+                            has_official_boq = len(tech_items) >= 5 and bool(parsed_boq_pages)
+                            if not has_official_boq:
+                                tech_items.append(
+                                    TechnicalSpecificationItem(
+                                        item_name=param_name,
+                                        item_number=item_number_val,
+                                        required_quantity=item_qty,
+                                        unit_of_measurement=item_unit,
+                                        technical_specifications=spec_val,
+                                        subsystem_or_category=eff_subsystem,
+                                        clause_heading=clause_label,
+                                        table_source=f"{rec.filename} | Page {rec.page_number} | Table {table_idx}",
+                                        table_columns=headers,
+                                        table_row_data=row_dict,
+                                        is_inherited_header=is_inherited,
+                                        raw_table_row=line.strip(),
+                                        verbatim_evidence=f"{param_name}: {spec_val[:120]}",
+                                        minimum_performance="Enterprise Grade / Conforming to specifications",
+                                        mandatory_standards="Adherence to prescribed tender parameters",
+                                        source_page=rec.page_number,
+                                        source_file=rec.filename,
+                                        document_id=rec.document_id,
+                                    )
                                 )
-                            )
+                            else:
+                                # Enrich matching master BOQ item with substantive parameter specifications
+                                matched_target = None
+                                sub_norm = re.sub(r"[^a-z0-9]", "", eff_subsystem.lower())
+                                for ti in tech_items:
+                                    ti_norm = re.sub(r"[^a-z0-9]", "", ti.item_name.lower())
+                                    if sub_norm and (sub_norm in ti_norm or ti_norm in sub_norm):
+                                        matched_target = ti
+                                        break
+                                if matched_target:
+                                    curr_spec = matched_target.technical_specifications or ""
+                                    param_entry = f"{param_name}: {spec_val}"
+                                    if param_entry not in curr_spec:
+                                        if curr_spec and curr_spec != matched_target.item_name:
+                                            if curr_spec.count(";") < 6:
+                                                matched_target.technical_specifications = f"{curr_spec}; {param_entry}"
+                                        else:
+                                            matched_target.technical_specifications = param_entry
                             compliance_items.append(
                                 ComplianceMatrixItem(
                                     requirement_id=f"REQ-TECH-{len(tech_items):03d}",
@@ -2120,6 +2596,42 @@ def extract_commercial_and_legal(
                     )
                 )
 
+        # Service Level Agreements (SLA), Breakdown Attendance & Restoration
+        if (
+            any(k in text_lower for k in ("schedule for servicing and maintenance", "service level agreement", "breakdown attendance", "restoration time", "call attendance", "within 48 hours", "within 24 hours"))
+        ):
+            m_att = re.search(r"(?:breakdown\s*attendance|call\s*attendance|attendance)[^\n\r.:]*?(?:within\s*)?(\d+\s*(?:hours?|hrs?|days?))[^\n\r.]*", text, re.I)
+            m_res = re.search(r"(?:restoration|replacement|resolution)[^\n\r.:]*?(?:within\s*)?(\d+\s*(?:hours?|hrs?|days?))[^\n\r.]*", text, re.I)
+            m_cap = re.search(r"(?:maximum\s*penalty|penalty\s*cap|levied\s*up\s*to)[^\n\r.:]*?(\d+\s*%)", text, re.I)
+            if m_att and "Breakdown Attendance SLA" not in seen_clauses:
+                seen_clauses.add("Breakdown Attendance SLA")
+                legal_clauses.append(
+                    ContractualClauseItem(
+                        clause_type="Breakdown Attendance SLA",
+                        summary=f"Breakdown Attendance SLA: {m_att.group(0).strip()}",
+                        clause_heading=_extract_clause_heading(text, m_att.start()),
+                        verbatim_evidence=m_att.group(0).strip()[:200],
+                        risk_level=RiskLevel.HIGH.value,
+                        source_page=rec.page_number,
+                        source_file=rec.filename,
+                        document_id=rec.document_id,
+                    )
+                )
+            if m_res and "Fault Restoration SLA" not in seen_clauses:
+                seen_clauses.add("Fault Restoration SLA")
+                legal_clauses.append(
+                    ContractualClauseItem(
+                        clause_type="Fault Restoration SLA",
+                        summary=f"Restoration SLA: {m_res.group(0).strip()}",
+                        clause_heading=_extract_clause_heading(text, m_res.start()),
+                        verbatim_evidence=m_res.group(0).strip()[:200],
+                        risk_level=RiskLevel.HIGH.value,
+                        source_page=rec.page_number,
+                        source_file=rec.filename,
+                        document_id=rec.document_id,
+                    )
+                )
+
         # General Payment Terms (fallback if priority structured payment terms not found)
         if payment_terms == "NOT FOUND" and ("payment" in text_lower or "terms of payment" in text_lower):
             m_pay = re.search(r"((?:payment(?:s)?|terms of payment|no part payment)[^\n\r.:]*?(?:100%|within\s*\d+\s*days|against\s*delivery|on\s*delivery|milestone|advance payment will be made)[^\n\r.]*)", flat_text, re.I)
@@ -2145,10 +2657,18 @@ def extract_commercial_and_legal(
         # Delivery Obligations
         if delivery_obligations == "NOT FOUND" and ("8–12 weeks" in flat_text or "8-12 weeks" in flat_text):
             delivery_obligations = "Delivery of all Products within 8–12 weeks from date of issuance of formal Purchase Order; Entire completion of supply, installation, testing and commissioning within 90 days from inspection (Clause B & C)"
-        elif delivery_obligations == "NOT FOUND" and ("delivery" in text_lower or "supply of item" in text_lower):
-            m_del = re.search(r"(?:time for supply of item|delivery schedule expected|delivery of all products within\s*[\d\w\s\-]+weeks?|complete the delivery within\s*[\d\w\s\-]+weeks?)[^\n\r.]*", flat_text, re.I)
+        elif delivery_obligations == "NOT FOUND" and any(k in text_lower for k in ("delivery", "supply of item", "completion period", "delivery period", "time for supply")):
+            m_del = re.search(r"(?:time for supply of item|delivery schedule expected|delivery period|time of delivery|delivery of all products|complete the delivery|delivery shall be completed|delivered within|delivery within)\s*(?:is|should be|shall be|expected)?\s*[:\-–]?\s*([^\n\r.]+?(?:days?|weeks?|months?)|D\s*\+\s*\d+\s*Days?)[^\n\r.]*", flat_text, re.I)
             if m_del:
                 delivery_obligations = m_del.group(0).strip()
+            elif re.search(r"\b(?:D\s*\+\s*\d+\s*Days?)\b", text, re.I):
+                m_d = re.search(r"[^\n\r.]*?\b(D\s*\+\s*\d+\s*Days?)[^\n\r.]*", text, re.I)
+                if m_d:
+                    delivery_obligations = m_d.group(0).strip()
+            elif re.search(r"\bwithin\s*\d+(?:\s*\+\s*\d+)?\s*days\b", text, re.I):
+                m_days = re.search(r"[^\n\r.]*?\bwithin\s*\d+(?:\s*\+\s*\d+)?\s*days[^\n\r.]*", text, re.I)
+                if m_days:
+                    delivery_obligations = m_days.group(0).strip()
 
         # Contract Duration
         if contract_duration == "NOT FOUND" and ("contractual period of three (3) years" in flat_text.lower() or "contract period of 3 years" in flat_text.lower() or "total contractual period of three" in flat_text.lower()):
@@ -2291,6 +2811,29 @@ def extract_commercial_and_legal(
                 retention_val = m_ret.group(1).strip()
                 break
 
+    # Dynamic Warranty duration & obligation extraction strictly from tender text
+    warranty_costs = "Comprehensive warranty included in bid price"
+    for rec in records:
+        txt_l = rec.text.lower()
+        if "warranty" in txt_l:
+            m_w = re.search(
+                r"(?:comprehensive\s+(?:onsite\s+)?warranty(?:\s+period)?(?:\s+for|\s+of|\s+shall\s+be)?\s*[\d\w\s\(\)]+years?|warranty\s+(?:period\s+)?(?:of|shall be)\s*[\d\w\s\(\)]+years?[^\n\r.]*|(?:\d+|\bthree\b|\b3\b|\bfive\b|\b5\b)\s*years?\s*(?:comprehensive\s+)?(?:onsite\s+)?warranty[^\n\r.]*)",
+                rec.text,
+                re.I,
+            )
+            if m_w:
+                warranty_costs = m_w.group(0).strip()
+                break
+
+    # Structured Milestone percentage extraction
+    milestone_terms = payment_terms if payment_terms != "NOT FOUND" else "Milestone payments as per tender schedule"
+    for rec in records:
+        if any(k in rec.text.lower() for k in ("milestone", "stage of payment", "break-up of payment", "breakup of payment", "payment schedule")):
+            pct_lines = [ln.strip() for ln in rec.text.splitlines() if re.search(r"\b\d{1,2}%\b", ln) and len(ln.strip()) <= 120]
+            if len(pct_lines) >= 2:
+                milestone_terms = "Milestones: " + " | ".join(pct_lines[:4])
+                break
+
     commercial = CommercialFinancialAnalysis(
         estimated_value=inherited_est_val,
         estimated_value_page=default_page if inherited_est_val else None,
@@ -2303,7 +2846,7 @@ def extract_commercial_and_legal(
         payment_terms=payment_terms,
         payment_terms_page=payment_terms_page,
         advance_payment_allowed=advance_payment,
-        milestone_payments=payment_terms if payment_terms != "NOT FOUND" else "Milestone payments as per tender schedule",
+        milestone_payments=milestone_terms,
         retention_amount=retention_val,
         performance_bank_guarantee_pbg=pbg,
         security_deposit=security_deposit,
@@ -2313,7 +2856,7 @@ def extract_commercial_and_legal(
         price_escalation_clause="Firm price contract" if any("firm price" in r.text.lower() for r in records) else "NOT FOUND",
         penalties_and_liquidated_damages=ld_penalties,
         penalties_and_liquidated_damages_page=ld_penalties_page,
-        warranty_costs_obligation="Comprehensive warranty included in bid price",
+        warranty_costs_obligation=warranty_costs,
         amc_maintenance_costs_obligation="As stipulated in scope of work",
         bidder_impact_analysis=f"Commercial terms evaluated from tender: PBG={pbg}, LD={ld_penalties}.",
     )

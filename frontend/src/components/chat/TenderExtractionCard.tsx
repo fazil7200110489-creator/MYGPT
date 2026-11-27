@@ -11,7 +11,8 @@ import {
   AlertCircle,
   HelpCircle,
   EyeOff,
-  FileSearch
+  FileSearch,
+  Sparkles
 } from 'lucide-react'
 
 export interface TenderConflictAlternative {
@@ -33,9 +34,23 @@ export interface TenderFieldEvidence {
   source_sheet?: string | null
   source_text?: string | null
   confidence: number
-  status: 'VERIFIED' | 'NEEDS_REVIEW' | 'NOT_FOUND' | 'AMBIGUOUS' | 'UNREADABLE'
+  status:
+    | 'VERIFIED'
+    | 'NEEDS_REVIEW'
+    | 'NOT_FOUND'
+    | 'AMBIGUOUS'
+    | 'UNREADABLE'
+    | 'AUTO_CORRECTED'
+    | 'VERIFIED_CORRECT'
+    | 'CONFLICTING_EVIDENCE'
+    | 'UNVERIFIABLE'
   notes?: string | null
   alternatives?: TenderConflictAlternative[]
+  original_value?: string | null
+  corrected_value?: string | null
+  correction_status?: string | null
+  correction_reason?: string | null
+  root_cause?: string | null
 }
 
 export interface TenderExtractionPayload {
@@ -46,6 +61,17 @@ export interface TenderExtractionPayload {
   fields_found_count?: number
   fields_not_found_count?: number
   fields_ambiguous_count?: number
+  corrections_applied?: Array<{
+    field_name: string
+    original_value: string
+    corrected_value: string
+    status: string
+    reason: string
+    root_cause: string
+    source_page?: number
+    source_evidence?: string
+  }>
+  correction_audit_trail?: Array<any>
   basic_information?: Record<string, TenderFieldEvidence>
   financial_information?: Record<string, TenderFieldEvidence>
   important_dates?: Record<string, TenderFieldEvidence>
@@ -76,6 +102,16 @@ export interface TenderExtractionPayload {
 }
 
 const STATUS_BADGE: Record<string, { label: string; cls: string; icon: React.ReactNode }> = {
+  AUTO_CORRECTED: {
+    label: 'Auto-Corrected',
+    cls: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+    icon: <Sparkles className="h-3 w-3" />
+  },
+  VERIFIED_CORRECT: {
+    label: 'Verified Correct',
+    cls: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    icon: <CheckCircle2 className="h-3 w-3" />
+  },
   VERIFIED: {
     label: 'Verified',
     cls: 'bg-emerald-50 text-emerald-700 border-emerald-200',
@@ -86,10 +122,20 @@ const STATUS_BADGE: Record<string, { label: string; cls: string; icon: React.Rea
     cls: 'bg-amber-50 text-amber-700 border-amber-200',
     icon: <AlertCircle className="h-3 w-3" />
   },
+  CONFLICTING_EVIDENCE: {
+    label: 'Conflicting Evidence',
+    cls: 'bg-orange-50 text-orange-700 border-orange-200',
+    icon: <AlertTriangle className="h-3 w-3" />
+  },
   AMBIGUOUS: {
     label: 'Conflicting',
     cls: 'bg-orange-50 text-orange-700 border-orange-200',
     icon: <AlertTriangle className="h-3 w-3" />
+  },
+  UNVERIFIABLE: {
+    label: 'Unverifiable',
+    cls: 'bg-slate-100 text-slate-500 border-slate-200',
+    icon: <HelpCircle className="h-3 w-3" />
   },
   NOT_FOUND: {
     label: 'NOT_FOUND',
@@ -156,14 +202,26 @@ export const TenderExtractionCard: React.FC<TenderExtractionCardProps> = ({ extr
                     {field.label}
                   </div>
                   <div className="flex-1 min-w-0">
-                    <div
-                      className={
-                        field.value === 'NOT_FOUND'
-                          ? 'font-mono text-slate-400'
-                          : 'font-semibold text-slate-900 break-words'
-                      }
-                    >
-                      {field.value}
+                    <div className="flex items-center flex-wrap gap-1.5">
+                      {field.original_value && field.original_value !== field.value && (
+                        <span className="line-through text-slate-400 font-mono text-[11px]">
+                          {field.original_value}
+                        </span>
+                      )}
+                      {field.original_value && field.original_value !== field.value && (
+                        <span className="text-indigo-500 font-bold">→</span>
+                      )}
+                      <span
+                        className={
+                          field.value === 'NOT_FOUND'
+                            ? 'font-mono text-slate-400'
+                            : field.status === 'AUTO_CORRECTED'
+                            ? 'font-bold text-indigo-900 break-words'
+                            : 'font-semibold text-slate-900 break-words'
+                        }
+                      >
+                        {field.value}
+                      </span>
                     </div>
                     {srcLabel && (
                       <div className="mt-0.5 text-[11px] text-slate-500">
@@ -205,10 +263,41 @@ export const TenderExtractionCard: React.FC<TenderExtractionCardProps> = ({ extr
 
                 {isExpanded && (
                   <div className="mt-2 rounded-lg bg-slate-50 border border-slate-200 p-2.5 text-[11px] text-slate-700 space-y-1.5">
+                    {field.original_value && field.original_value !== field.value && (
+                      <div className="flex items-center gap-2 pb-1 border-b border-slate-200">
+                        <span className="font-semibold text-slate-600">Original Value:</span>
+                        <span className="font-mono text-slate-500 line-through">{field.original_value}</span>
+                        <span className="text-slate-400">|</span>
+                        <span className="font-semibold text-slate-600">Corrected Value:</span>
+                        <span className="font-bold text-indigo-700">{field.value}</span>
+                      </div>
+                    )}
+                    {field.root_cause && (
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-semibold text-slate-600">Identified Root Cause:</span>
+                        <span className="font-mono px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-bold">
+                          {field.root_cause}
+                        </span>
+                      </div>
+                    )}
+                    {field.correction_reason && (
+                      <div>
+                        <span className="font-semibold text-slate-600">Correction Reason: </span>
+                        <span className="text-slate-800">{field.correction_reason}</span>
+                      </div>
+                    )}
+                    {field.source_page && (
+                      <div>
+                        <span className="font-semibold text-slate-600">Original Tender Page: </span>
+                        <span className="text-slate-800 font-medium">Page {field.source_page}</span>
+                      </div>
+                    )}
                     {field.source_text && (
                       <div>
-                        <span className="font-semibold text-slate-600">Supporting Source Text: </span>
-                        <span className="italic">"{field.source_text}"</span>
+                        <span className="font-semibold text-slate-600">Exact Supporting Source Evidence: </span>
+                        <span className="italic bg-amber-50/70 px-1 py-0.5 rounded text-slate-900 border border-amber-100">
+                          "{field.source_text}"
+                        </span>
                       </div>
                     )}
                     {field.alternatives && field.alternatives.length > 0 && (
@@ -268,6 +357,21 @@ export const TenderExtractionCard: React.FC<TenderExtractionCardProps> = ({ extr
           )}
         </div>
       </div>
+
+      {/* Ground-Truth Self-Correction Alert Banner */}
+      {extraction.corrections_applied && extraction.corrections_applied.length > 0 && (
+        <div className="rounded-xl border border-indigo-200 bg-linear-to-r from-indigo-50 to-blue-50 px-4 py-2.5 flex items-center justify-between text-xs text-indigo-900 shadow-2xs">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-indigo-600 shrink-0" />
+            <span>
+              <strong>Ground-Truth Self-Correction Active:</strong> {extraction.corrections_applied.length} field(s) were automatically verified and corrected directly from original tender evidence.
+            </span>
+          </div>
+          <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-bold text-indigo-700">
+            {extraction.corrections_applied.length} Auto-Corrected
+          </span>
+        </div>
+      )}
 
       {/* Sections 1 - 4 */}
       {renderSection(

@@ -330,48 +330,55 @@ class TenderIntelligenceEngine:
         lines: List[str] = []
         ov_page = overview.citations[0].page_number if overview.citations else 1
         current_date_str = datetime.now().strftime("%Y-%m-%d")
+        emd_p = overview.emd_page or commercial.emd_page or ov_page
+        dl_p = overview.bid_submission_deadline_page or ov_page
+        to_p = getattr(eligibility, "annual_turnover_page", None) or (eligibility.conditions[0].source_page if eligibility.conditions else ov_page)
+        exp_p = getattr(eligibility, "similar_work_page", None) or (eligibility.conditions[0].source_page if eligibility.conditions else ov_page)
 
         # 1. Document Identity & Overview
         lines.append("=== SECTION 1: TENDER IDENTITY & BASIC PARAMETERS ===")
         lines.append(f"- Current Reference Date: {current_date_str}")
         lines.append(f"- Tender Title: {(overview.tender_title or 'Tender')[:100]} [Page {ov_page}]")
         lines.append(f"- Authority: {(overview.department_organization or 'Authority')[:60]} [Page {ov_page}]")
+        if overview.project_location and overview.project_location not in ("NOT FOUND", "Not specified", "N/A"):
+            lines.append(f"- Project Site / Execution Location: {overview.project_location[:80]}")
         if overview.end_user_beneficiary and overview.end_user_beneficiary not in ("Not specified", "N/A", overview.department_organization):
             lines.append(f"- End-User / Beneficiary: {overview.end_user_beneficiary[:60]} [Page {ov_page}]")
         lines.append(f"- Ref No: {(overview.tender_reference_number or 'N/A')[:50]}")
         lines.append(f"- Estimated Value: {overview.estimated_project_value or 'Not disclosed'}")
-        lines.append(f"- EMD: {overview.emd_value or commercial.emd_amount or 'Not specified'} [Page {ov_page}]")
-        lines.append(f"- Submission Deadline: {overview.bid_submission_deadline or 'Not specified'} [Page {ov_page}]")
+        lines.append(f"- EMD: {overview.emd_value or commercial.emd_amount or 'Not specified'} [Page {emd_p}]")
+        lines.append(f"- Submission Deadline: {overview.bid_submission_deadline or 'Not specified'} [Page {dl_p}]")
+        if overview.tender_fee:
+            lines.append(f"- Tender Fee: {overview.tender_fee}")
         if overview.delivery_implementation_period:
             lines.append(f"- Delivery Period: {overview.delivery_implementation_period[:60]}")
         if overview.warranty_maintenance_period:
             lines.append(f"- Warranty: {overview.warranty_maintenance_period[:60]}")
 
         # 2. Bidder Eligibility & Pre-Qualification
-        el_page = eligibility.conditions[0].source_page if eligibility.conditions else ov_page
         lines.append("\n=== SECTION 2: BIDDER ELIGIBILITY & PRE-QUALIFICATION ===")
         turnover_val = eligibility.main_bidder_turnover or eligibility.annual_turnover_requirement or "As per tender terms"
-        lines.append(f"- Turnover: {turnover_val[:60]} [Page {el_page}]")
-        lines.append(f"- Past Experience: {eligibility.similar_work_experience[:80]} [Page {el_page}]")
+        lines.append(f"- Turnover: {turnover_val[:120]} [Page {to_p}]")
+        lines.append(f"- Past Experience: {eligibility.similar_work_experience[:140]} [Page {exp_p}]")
         if eligibility.conditions:
-            for cond in eligibility.conditions[:2]:
-                lines.append(f"  * [{cond.category}] {cond.department_requirement[:60]} [Page {cond.source_page}]")
+            for cond in eligibility.conditions[:16]:
+                lines.append(f"  * [{cond.category}] {cond.department_requirement[:110]} [Page {cond.source_page}]")
 
         # 3. Technical Scope & Specifications
         lines.append("\n=== SECTION 3: TECHNICAL SCOPE & BOQ SUMMARY ===")
-        lines.append(f"- Scope: {(scope.overview or overview.scope_of_work_summary or '')[:100]}")
+        lines.append(f"- Scope: {(scope.overview or overview.scope_of_work_summary or '')[:120]}")
         if specs.items:
             lines.append("- Critical BOQ Items:")
-            for item in specs.items[:3]:
+            for item in specs.items[:10]:
                 qty = f" (Qty: {item.required_quantity})" if item.required_quantity else ""
-                lines.append(f"  * {item.item_name[:40]}{qty} [Page {item.source_page}]")
+                lines.append(f"  * {item.item_name[:80]}{qty} [Page {item.source_page}]")
 
         # 4. OEM & Consortium Requirements
         oem_page = oem.oem_requirements[0].source_page if oem.oem_requirements else ov_page
         oem_details = oem.oem_requirements[0].details[:80] if oem.oem_requirements else "Standard"
         lines.append("\n=== SECTION 4: OEM & CONSORTIUM ===")
         lines.append(f"- OEM Authorization: {'Yes (' + oem_details + ')' if oem.oem_authorization_required else 'Not mandated'} [Page {oem_page}]")
-        lines.append(f"- Consortium / JV Allowed: {(eligibility.consortium_joint_venture_allowed or 'As per tender')[:50]} [Page {el_page}]")
+        lines.append(f"- Consortium / JV Allowed: {(eligibility.consortium_joint_venture_allowed or 'As per tender')[:60]}")
 
         # 5. Commercial Terms & Legal Risk Clauses
         comm_page = commercial.citations[0].page_number if commercial.citations else ov_page
@@ -380,7 +387,7 @@ class TenderIntelligenceEngine:
         lines.append(f"- Delay Penalties (LD): {(commercial.penalties_and_liquidated_damages or 'As per tender')[:80]} [Page {comm_page}]")
         lines.append(f"- PBG / Security Deposit: {(commercial.performance_bank_guarantee_pbg or commercial.security_deposit or 'As per tender')[:80]} [Page {comm_page}]")
         if legal.significant_risk_clauses:
-            for cl in legal.significant_risk_clauses[:2]:
+            for cl in legal.significant_risk_clauses[:3]:
                 ev = cl.verbatim_evidence[:60] if cl.verbatim_evidence else cl.summary[:60]
                 lines.append(f"  * [{cl.clause_type}] (Page {cl.source_page}): {ev}")
 
@@ -561,7 +568,7 @@ class TenderIntelligenceEngine:
                 task_id, "preparing_recommendations", "Preparing tender consultant recommendations...", status="running"
             )
         try:
-            res_json = self._call_gemma_json(prompt, max_tokens=220)
+            res_json = self._call_gemma_json(prompt, max_tokens=512)
         except Exception as gemma_err:
             logger.warning(f"Gemma inference error: {gemma_err}")
             if task_id:
@@ -608,6 +615,15 @@ class TenderIntelligenceEngine:
             res_json.get("recommendation_rationale")
             or f"Tender terms are viable but require strict adherence to {eligibility_obj.annual_turnover_requirement or 'turnover'} and OEM back-to-back commitments."
         )
+        turnover_req = eligibility_obj.main_bidder_turnover or eligibility_obj.annual_turnover_requirement
+        if turnover_req and turnover_req not in ("NOT FOUND", "Not specified", None):
+            if any(ph in rec_rationale.lower() for ph in ("turnover is not specified", "missing turnover", "turnover threshold is not specified", "no turnover threshold", "lacks a specific turnover")):
+                rec_rationale = re.sub(
+                    r"(?:turnover is not specified|missing turnover|turnover threshold is not specified|no turnover threshold|lacks a specific turnover)[^.]*",
+                    f"Annual turnover requirement is verified at {turnover_req}",
+                    rec_rationale,
+                    flags=re.I,
+                )
         assessment = (
             res_json.get("overall_tender_assessment")
             or f"Commercially feasible project with standard government tender requirements for {overview_obj.department_organization}."
@@ -706,7 +722,16 @@ class TenderIntelligenceEngine:
         combined_contradictions = list(dict.fromkeys(detected_contradictions + [str(c) for c in llm_contradictions if isinstance(c, str)]))
         missing_info = res_json.get("missing_technical_information") or []
 
+        crit_count = sum(1 for r in risks if r.risk_level in (RiskLevel.CRITICAL.value, "CRITICAL", "Critical"))
+        high_count = sum(1 for r in risks if r.risk_level in (RiskLevel.HIGH.value, "HIGH", "High"))
+        med_count = sum(1 for r in risks if r.risk_level in (RiskLevel.MEDIUM.value, "MEDIUM", "Medium"))
+        low_count = sum(1 for r in risks if r.risk_level in (RiskLevel.LOW.value, "LOW", "Low"))
+
         risks_obj = RiskContradictionAnalysis(
+            critical_risks_count=crit_count,
+            high_risks_count=high_count,
+            medium_risks_count=med_count,
+            low_risks_count=low_count,
             risks=risks,
             contradictions_found=combined_contradictions,
             missing_technical_information=missing_info,
@@ -958,6 +983,50 @@ class TenderIntelligenceEngine:
             f"Gemma={t_gemma}s, Validation={t_validation}s, Total={total_time}s"
         )
 
+        # Ground-Truth Adaptive Correction Pass on Overview & Commercial
+        try:
+            from backend.app.services.adaptive_learning.correction_manager import correction_manager
+            from backend.app.services.adaptive_learning.learning_schema import CorrectionRecord, ErrorStatus, RootCauseType
+            if report.overview.emd_value in (None, "NOT FOUND", "Not specified", "NOT SPECIFIED IN TENDER"):
+                disc = correction_manager._discover_field_evidence("bid_emd_value", records)
+                if disc and disc[3]:  # is_unambiguous
+                    val, page_num, snip, _, _ = disc
+                    report.overview.emd_value = val
+                    report.overview.emd_page = page_num
+                    report.commercial_financial.emd_amount = val
+                    report.commercial_financial.emd_amount_and_mode = val
+                    report.commercial_financial.emd_page = page_num
+                    c_rec = CorrectionRecord(
+                        field_name="bid_emd_value",
+                        original_value="NOT_FOUND",
+                        corrected_value=val,
+                        status=ErrorStatus.AUTO_CORRECTED,
+                        reason=f"Located verified ground-truth evidence on Page {page_num}",
+                        root_cause=RootCauseType.RETRIEVAL_FAILURE,
+                        source_page=page_num,
+                        source_evidence=snip,
+                    )
+                    report.corrections_applied.append(c_rec.model_dump())
+                    report.correction_audit_trail.append({
+                        "dimension": "Overview / Commercial",
+                        "field": "bid_emd_value",
+                        "corrected_value": val,
+                        "source_page": page_num,
+                        "reason": c_rec.reason,
+                    })
+                    # Add evidence citation
+                    cit = TenderEvidenceCitation(
+                        filename=records[page_num - 1].filename if page_num <= len(records) else "tender.pdf",
+                        page_number=page_num,
+                        clause_or_section="EMD / Earnest Money Deposit",
+                        source_text=snip,
+                        classification="Commercial",
+                    )
+                    if not any(c.page_number == page_num and "emd" in (c.clause_or_section or "").lower() for c in report.overview.citations):
+                        report.overview.citations.append(cit)
+        except Exception as ce:
+            logger.warning(f"[CONSULTANT] Adaptive correction encounter warning: {ce}")
+
         # Programmatic Validation
         report = intelligence_validator.validate_report(report, records)
 
@@ -1061,6 +1130,50 @@ class TenderIntelligenceEngine:
             bid_strategy=strategy_obj,
             action_roadmap=roadmap_obj,
         )
+
+        # Ground-Truth Adaptive Correction Pass on Overview & Commercial
+        try:
+            from backend.app.services.adaptive_learning.correction_manager import correction_manager
+            from backend.app.services.adaptive_learning.learning_schema import CorrectionRecord, ErrorStatus, RootCauseType
+            if report.overview.emd_value in (None, "NOT FOUND", "Not specified", "NOT SPECIFIED IN TENDER"):
+                disc = correction_manager._discover_field_evidence("bid_emd_value", records)
+                if disc and disc[3]:  # is_unambiguous
+                    val, page_num, snip, _, _ = disc
+                    report.overview.emd_value = val
+                    report.overview.emd_page = page_num
+                    report.commercial_financial.emd_amount = val
+                    report.commercial_financial.emd_amount_and_mode = val
+                    report.commercial_financial.emd_page = page_num
+                    c_rec = CorrectionRecord(
+                        field_name="bid_emd_value",
+                        original_value="NOT_FOUND",
+                        corrected_value=val,
+                        status=ErrorStatus.AUTO_CORRECTED,
+                        reason=f"Located verified ground-truth evidence on Page {page_num}",
+                        root_cause=RootCauseType.RETRIEVAL_FAILURE,
+                        source_page=page_num,
+                        source_evidence=snip,
+                    )
+                    report.corrections_applied.append(c_rec.model_dump())
+                    report.correction_audit_trail.append({
+                        "dimension": "Overview / Commercial",
+                        "field": "bid_emd_value",
+                        "corrected_value": val,
+                        "source_page": page_num,
+                        "reason": c_rec.reason,
+                    })
+                    # Add evidence citation
+                    cit = TenderEvidenceCitation(
+                        filename=records[page_num - 1].filename if page_num <= len(records) else "tender.pdf",
+                        page_number=page_num,
+                        clause_or_section="EMD / Earnest Money Deposit",
+                        source_text=snip,
+                        classification="Commercial",
+                    )
+                    if not any(c.page_number == page_num and "emd" in (c.clause_or_section or "").lower() for c in report.overview.citations):
+                        report.overview.citations.append(cit)
+        except Exception as ce:
+            logger.warning(f"[CONSULTANT] Adaptive correction encounter warning: {ce}")
 
         # Programmatic Validation
         report = intelligence_validator.validate_report(report, records)
@@ -1568,7 +1681,16 @@ class TenderIntelligenceEngine:
         combined_contradictions = list(dict.fromkeys(detected_contradictions + [str(c) for c in llm_contradictions if isinstance(c, str)]))
         missing_info = res_json.get("missing_technical_information") or []
 
+        crit_count = sum(1 for r in risks if r.risk_level in (RiskLevel.CRITICAL.value, "CRITICAL", "Critical"))
+        high_count = sum(1 for r in risks if r.risk_level in (RiskLevel.HIGH.value, "HIGH", "High"))
+        med_count = sum(1 for r in risks if r.risk_level in (RiskLevel.MEDIUM.value, "MEDIUM", "Medium"))
+        low_count = sum(1 for r in risks if r.risk_level in (RiskLevel.LOW.value, "LOW", "Low"))
+
         risk_analysis = RiskContradictionAnalysis(
+            critical_risks_count=crit_count,
+            high_risks_count=high_count,
+            medium_risks_count=med_count,
+            low_risks_count=low_count,
             risks=risks,
             contradictions_found=combined_contradictions,
             missing_technical_information=missing_info,
@@ -1577,9 +1699,27 @@ class TenderIntelligenceEngine:
 
         # Strategy
         rec = res_json.get("recommendation") or BidRecommendation.PROCEED_WITH_CAUTION.value
+        rec_rationale = res_json.get("recommendation_rationale") or "Tender terms are viable but require strict adherence to PQ criteria and OEM back-to-back warranty."
+        if eligibility.annual_turnover_requirement not in ("NOT FOUND", "Not specified", None):
+            if any(ph in rec_rationale.lower() for ph in ("turnover is not specified", "missing turnover", "turnover threshold is not specified", "no turnover threshold", "lacks a specific turnover")):
+                rec_rationale = re.sub(
+                    r"(?:turnover is not specified|missing turnover|turnover threshold is not specified|no turnover threshold|lacks a specific turnover)[^.]*",
+                    f"Annual turnover requirement is verified at {eligibility.annual_turnover_requirement} (Page {getattr(eligibility, 'annual_turnover_page', None) or 'N/A'})",
+                    rec_rationale,
+                    flags=re.I,
+                )
+
+        priorities = res_json.get("bid_preparation_priorities") or [
+            "1. Secure OEM Manufacturer Authorization Form (MAF)",
+            "2. Assemble CA-audited turnover and similar work completion certificates",
+            "3. Deposit EMD and tender fee before deadline",
+        ]
+        if overview.tender_fee and any(k in overview.tender_fee.lower() for k in ("nil", "free", "exempted")):
+            priorities = [re.sub(r"and tender fee", "(Tender Fee is NIL/Exempted)", p, flags=re.I) for p in priorities]
+
         strategy = BidStrategyAnalysis(
             recommendation=rec,
-            recommendation_rationale=res_json.get("recommendation_rationale") or "Tender terms are viable but require strict adherence to PQ criteria and OEM back-to-back warranty.",
+            recommendation_rationale=rec_rationale,
             overall_tender_assessment=res_json.get("overall_tender_assessment") or "Commercially feasible project with standard government tender requirements.",
             key_qualification_hurdles=[
                 f"Turnover: {eligibility.annual_turnover_requirement or 'As per tender'}",
@@ -1594,11 +1734,7 @@ class TenderIntelligenceEngine:
                 f"Query 1 [Page {p_num}]: Clarify whether equivalent certifications are acceptable for technical specs.",
                 f"Query 2 [Page {p_num}]: Clarify payment milestone timeline from date of physical delivery.",
             ],
-            bid_preparation_priorities=res_json.get("bid_preparation_priorities") or [
-                "1. Secure OEM Manufacturer Authorization Form (MAF)",
-                "2. Assemble CA-audited turnover and similar work completion certificates",
-                "3. Deposit EMD and tender fee before deadline",
-            ],
+            bid_preparation_priorities=priorities,
             recommended_next_steps=[
                 "Attend pre-bid meeting / submit written queries before pre-bid query cutoff",
                 "Request draft MAF format from shortlisted OEMs",

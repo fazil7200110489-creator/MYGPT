@@ -2,7 +2,7 @@
 
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class EvidenceClassification(str, Enum):
@@ -396,6 +396,26 @@ class RiskContradictionAnalysis(BaseModel):
     missing_technical_information: List[str] = Field(default_factory=list)
     overall_risk_verdict: str = Field(default="")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _calculate_risk_counts(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            risks = data.get("risks") or []
+            if risks:
+                crit = sum(1 for r in risks if (r.get("risk_level") if isinstance(r, dict) else getattr(r, "risk_level", None)) in (RiskLevel.CRITICAL.value, "CRITICAL", "Critical"))
+                high = sum(1 for r in risks if (r.get("risk_level") if isinstance(r, dict) else getattr(r, "risk_level", None)) in (RiskLevel.HIGH.value, "HIGH", "High"))
+                med = sum(1 for r in risks if (r.get("risk_level") if isinstance(r, dict) else getattr(r, "risk_level", None)) in (RiskLevel.MEDIUM.value, "MEDIUM", "Medium"))
+                low = sum(1 for r in risks if (r.get("risk_level") if isinstance(r, dict) else getattr(r, "risk_level", None)) in (RiskLevel.LOW.value, "LOW", "Low"))
+                if not data.get("critical_risks_count"):
+                    data["critical_risks_count"] = crit
+                if not data.get("high_risks_count"):
+                    data["high_risks_count"] = high
+                if not data.get("medium_risks_count"):
+                    data["medium_risks_count"] = med
+                if not data.get("low_risks_count"):
+                    data["low_risks_count"] = low
+        return data
+
 
 # ============================================================================
 # Section J: Bid Strategy and Consultant Recommendations
@@ -476,6 +496,8 @@ class TenderConsultantReport(BaseModel):
     # Metadata & Quality Control
     validation_status: str = "VERIFIED"
     verification_notes: List[str] = Field(default_factory=list)
+    corrections_applied: List[Dict[str, Any]] = Field(default_factory=list)
+    correction_audit_trail: List[Dict[str, Any]] = Field(default_factory=list)
     unreadable_pages: List[int] = Field(default_factory=list)
     cache_hit: bool = False
     stages_invoking_gemma: List[str] = Field(default_factory=list)
