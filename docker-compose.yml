@@ -18,7 +18,7 @@ services:
       MYGPT_TENDER_JOB_TTL_SECONDS: 86400
 
     volumes:
-      - ./models:/app/models:ro
+      - ${MYGPT_MODELS_DIR:-./models}:/app/models:ro
       - mygpt_tender_data:/app/data
       - mygpt_logs:/app/logs
 
