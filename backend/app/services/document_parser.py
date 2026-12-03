@@ -47,13 +47,18 @@ try:
 except ImportError:
     BeautifulSoup = None
 
+try:
+    import pymupdf4llm
+except ImportError:
+    pymupdf4llm = None
+
 from .ocr_service import ocr_service
 
 BINARY_EXTENSIONS = {
     ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".xlsm", ".pptx", ".ppt",
     ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".webp", ".gif",
 }
-_PARSE_CACHE_VERSION = "v7"
+_PARSE_CACHE_VERSION = "v8"
 _PARSE_CACHE_DIR = os.path.join("data", "cache", "parsed")
 
 
@@ -463,7 +468,14 @@ class DocumentParser:
 
             clean_rows: List[List[str]] = []
             for r in raw_rows:
-                cells = [re.sub(r"\s+", " ", str(c or "")).strip() for c in r]
+                cells = []
+                for c in r:
+                    cell_s = re.sub(r"\s+", " ", str(c or "")).strip()
+                    # Fix PyMuPDF split date/decimal dots like "31 03 2023 . ." -> "31.03.2023"
+                    m_dt_dots = re.match(r"^(\d{2})\s+(\d{2})\s+(\d{4})(?:\s*\.\s*\.)?(.*)$", cell_s)
+                    if m_dt_dots:
+                        cell_s = f"{m_dt_dots.group(1)}.{m_dt_dots.group(2)}.{m_dt_dots.group(3)}{m_dt_dots.group(4)}".strip()
+                    cells.append(cell_s)
                 if any(cells):
                     clean_rows.append(cells)
 
@@ -603,31 +615,29 @@ class DocumentParser:
                         timings["pdf_table_ms"] += (time.time() - t_tbl_start) * 1000.0
                         table_pages_scanned += 1
 
+                    # Optional pymupdf4llm enrichment only on early Key/Critical Dates pages when PyMuPDF tables are absent or fragmented
+                    llm_md_tables = ""
+                    if pymupdf4llm is not None and idx <= 8 and (
+                        any(k in nt_lower for k in ("key dates", "critical dates", "important dates"))
+                        or (idx <= 2 and not page_tables)
+                    ):
+                        try:
+                            md_page = pymupdf4llm.to_markdown(doc, pages=[idx - 1])
+                            md_tbl_lines = [ln for ln in md_page.splitlines() if ln.strip().startswith("|")]
+                            if md_tbl_lines:
+                                llm_md_tables = "\n".join(md_tbl_lines).replace("<br>", " ")
+                        except Exception:
+                            pass
+
+                    table_markdown = llm_md_tables or "\n\n".join(
+                        t["markdown"] for t in page_tables if t.get("markdown")
+                    )
+
                     combined = native_text
                     if not native_text or len(native_text) < 50:
-                        combined = table_text or native_text
-                    elif table_text and len(table_text) > 10:
-                        # Avoid duplicating table content if cells are already embedded in native_text
-                        has_embedded_cells = False
-                        if page_tables:
-                            cand_cells: List[str] = []
-                            for tbl in page_tables:
-                                for h in tbl.get("headers", []):
-                                    h_clean = re.sub(r"[^a-zA-Z0-9]", "", str(h))
-                                    if len(h_clean) >= 3:
-                                        cand_cells.append(str(h).strip())
-                                for r in tbl.get("rows", []):
-                                    for c in r:
-                                        c_clean = re.sub(r"[^a-zA-Z0-9]", "", str(c))
-                                        if len(c_clean) >= 4:
-                                            cand_cells.append(str(c).strip())
-                                    if len(cand_cells) >= 6:
-                                        break
-                                if len(cand_cells) >= 6:
-                                    break
-                            has_embedded_cells = any(c.lower() in native_text.lower() for c in cand_cells if len(c) >= 3)
-                        if not has_embedded_cells:
-                            combined = f"{native_text}\n\n{table_text}".strip()
+                        combined = table_markdown or table_text or native_text
+                    elif table_markdown:
+                        combined = f"{native_text}\n\n[STRUCTURED_TABLES]\n{table_markdown}".strip()
 
                     headings = self._extract_page_headings(combined)
                     compact_len = len(re.sub(r"\s+", "", native_text))
@@ -648,10 +658,12 @@ class DocumentParser:
                         "text": combined,
                         "native_text": native_text,
                         "tables": page_tables,
+                        "table_markdown": table_markdown,
+                        "ocr_text": "",
                         "headings": headings,
                         "is_ocr": False,
                         "has_images": has_images,
-                        "extraction_method": "pymupdf_text_table" if page_tables else "pymupdf_text",
+                        "extraction_method": "pymupdf4llm_table" if llm_md_tables else ("pymupdf_text_table" if page_tables else "pymupdf_text"),
                         "extraction_status": status,
                         "unreadable_reason": unreadable_reason,
                     })
@@ -704,8 +716,9 @@ class DocumentParser:
                 ocr_engine = ocr_res.get("engine") or ocr_engine
                 ocr_txt = (ocr_res.get("text") or "").strip()
                 if ocr_txt:
+                    entry["ocr_text"] = ocr_txt
                     existing = (entry.get("text") or "").strip()
-                    entry["text"] = f"{existing}\n{ocr_txt}".strip() if existing else ocr_txt
+                    entry["text"] = f"{existing}\n\n[OCR_TEXT]\n{ocr_txt}".strip() if existing else ocr_txt
                     entry["is_ocr"] = True
                     entry["ocr_confidence"] = ocr_res.get("ocr_confidence")
                     entry["extraction_method"] = f"ocr:{ocr_res.get('engine')}"

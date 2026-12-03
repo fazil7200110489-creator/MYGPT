@@ -5,6 +5,7 @@ structures, providing precise, page-grounded evidence blocks for each
 consulting analysis dimension within Gemma's context budget.
 """
 
+import os
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 from loguru import logger
@@ -106,6 +107,23 @@ class IntelligenceRetriever:
             enriched_docs = enriched
 
         index, _ = get_or_build_index(enriched_docs)
+
+        # Layer 1 CanonicalEvidenceStore: enabled by default as the shared evidence layer
+        enable_l1 = os.getenv("ENABLE_LAYER1_DOC_UNDERSTANDING", "true").lower() in ("true", "1")
+        if enable_l1 and records and getattr(index, "canonical_evidence", None) is None:
+            try:
+                from backend.app.services.document_understanding.document_understanding_service import document_understanding_service
+                primary_doc = enriched_docs[0] if enriched_docs else {}
+                doc_id = str(primary_doc.get("document_id") or primary_doc.get("id") or "doc_primary")
+                filename = str(primary_doc.get("filename") or (records[0].filename if records else "tender.pdf"))
+                index.canonical_evidence = document_understanding_service.process_document(
+                    document_id=doc_id,
+                    filename=filename,
+                    records=records,
+                )
+            except Exception as e:
+                logger.warning(f"[DOC_UNDERSTANDING] Layer 1 document understanding pass failed cleanly: {e}")
+
         return index, records, enriched_docs
 
     def retrieve_dimension_pages(
@@ -137,14 +155,23 @@ class IntelligenceRetriever:
         scored_pages.sort(key=lambda x: x[1], reverse=True)
 
         selected: List[Tuple[PageRecord, float, List[str]]] = []
+        seen_pages: Set[int] = set()
         total_chars = 0
         for p_idx, score, matched in scored_pages[:max_pages]:
-            rec = index.records[p_idx]
-            rec_len = len(rec.text)
-            if total_chars + min(rec_len, 1500) > max_chars and selected:
-                break
-            selected.append((rec, score, matched))
-            total_chars += rec_len
+            # Include immediate surrounding context page (p_idx + 1) when tables/clauses continue
+            for cand_idx in (p_idx, p_idx + 1):
+                if cand_idx >= len(index.records):
+                    continue
+                rec = index.records[cand_idx]
+                if rec.page_number in seen_pages:
+                    continue
+                rec_len = len(rec.text)
+                if total_chars + min(rec_len, 1500) > max_chars and selected:
+                    break
+                seen_pages.add(rec.page_number)
+                tag = matched if cand_idx == p_idx else ["adjacent_context"]
+                selected.append((rec, score if cand_idx == p_idx else score * 0.7, tag))
+                total_chars += rec_len
 
         # If keyword search was too sparse, pick early introductory pages as fallback
         if not selected and index.records:

@@ -340,12 +340,12 @@ class QwenAnswerModel(BaseAnswerModel):
         # Optimized for Intel i7 dual-core / quad-thread L3 cache locality (benchmarked at 3.96 tok/s)
         logger.info(
             f"[MODEL_LOAD] Loading {display_name} from {model_path} "
-            f"(threads={threads}, ctx=2048, batch=512, chat_format={'None(gguf_default)' if is_gemma else 'chatml'})..."
+            f"(threads={threads}, ctx=4096, batch=512, chat_format={'None(gguf_default)' if is_gemma else 'chatml'})..."
         )
         start_t = time.time()
         llama_kwargs: Dict[str, Any] = {
             "model_path": model_path,
-            "n_ctx": 2048,
+            "n_ctx": 4096,
             "n_threads": threads,
             "n_threads_batch": threads,
             "n_batch": 512,
@@ -356,7 +356,7 @@ class QwenAnswerModel(BaseAnswerModel):
         elapsed = time.time() - start_t
         logger.info(
             f"[GEMMA_MODEL_LOADED] model={display_name} path={model_path} "
-            f"threads={threads} n_ctx=2048 n_batch=512 load_time={elapsed:.2f}s"
+            f"threads={threads} n_ctx=4096 n_batch=512 load_time={elapsed:.2f}s"
         )
         return llm, elapsed
 
@@ -619,8 +619,8 @@ class QwenAnswerModel(BaseAnswerModel):
                 f"temperature={temperature}"
             )
 
-            # Ensure prompt does not overflow 2048 ctx (reserve max_tokens for generation)
-            max_allowed_prompt_chars = max(1200, (2048 - max_tokens - 64) * 3)
+            # Ensure prompt does not overflow 4096 ctx (reserve max_tokens for generation)
+            max_allowed_prompt_chars = max(1200, (4096 - max_tokens - 64) * 3)
             if prompt_chars > max_allowed_prompt_chars:
                 logger.info(
                     f"[PROMPT_TRUNCATION] Prompt {prompt_chars} chars exceeds safe limit "
@@ -1230,16 +1230,19 @@ class QwenAnswerModel(BaseAnswerModel):
         if not text or len(text.strip()) < 3:
             return False
         clean = text.strip()
+        # Allow structured JSON, JSON arrays, and markdown code blocks directly
+        if clean.startswith(("{", "[", "```json", "```")) or ("{" in clean and "}" in clean):
+            return True
         # Strip standard Markdown horizontal rules (---, -----, ===) before checking symbol spam
         no_hr = re.sub(r"^\s*[-=*_]{3,}\s*$", "", clean, flags=re.MULTILINE).strip()
         if not no_hr:
             return False
         # Reject symbol/punctuation spam loops e.g. "!!!!!!" or "BD%+;D%!..."
-        if re.search(r'[!@#$%^&*()_+=\[\]{}|\\;:\'",.<>/?`~-]{5,}', no_hr):
+        if re.search(r'[!@#$%^&*()_+=\[\]{}|\\;:\'",.<>/?`~-]{6,}', no_hr):
             return False
         alphanumeric = sum(c.isalnum() or c.isspace() for c in no_hr)
-        # Output must be at least 65% alphanumeric/spaces
-        return (alphanumeric / len(no_hr)) >= 0.65
+        # Output must be at least 50% alphanumeric/spaces
+        return (alphanumeric / len(no_hr)) >= 0.50
 
     def _generate_fallback_general_response(self, prompt: str) -> str:
         """Deterministic, clean general response when local model outputs invalid tokens or errors."""

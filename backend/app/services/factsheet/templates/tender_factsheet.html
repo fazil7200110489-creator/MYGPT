@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>TENDER FACTSHEET - {{ meta.tender_id }}</title>
+<style>
+{{ css_content }}
+</style>
+</head>
+<body>
+
+<div class="fs-main-title">TENDER FACTSHEET</div>
+
+{% if validation.warnings and validation.warnings|length > 0 %}
+<div class="fs-warning-box">
+  <strong>Verification Notices ({{ validation.warnings_count }}):</strong>
+  {% for w in validation.warnings %}{{ w }}{% if not loop.last %}; {% endif %}{% endfor %}
+</div>
+{% endif %}
+
+{% macro render_kv_table(section) %}
+<div class="fs-section-header">{{ section.number }}. {{ section.title }}</div>
+<table class="fs-table">
+  <thead>
+    <tr>
+      <th style="width:32%;">{{ section.columns[0] }}</th>
+      <th style="width:68%;">{{ section.columns[1] }}</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for r in section.rows %}
+    <tr>
+      <td class="fs-label-col">{{ r.label }}</td>
+      <td class="fs-val-col">
+        {% if r.status == 'CONFLICT' %}
+          <span class="fs-conflict">{{ r.conflict_note or r.value }}</span>
+          <span class="badge-conflict">Conflict</span>
+        {% elif r.value == 'Not Found in Tender Document' %}
+          <span class="fs-missing">{{ r.value }}</span>
+        {% else %}
+          {{ r.value }}
+          {% if r.source_page %}<span class="badge-pg">Pg {{ r.source_page }}</span>{% endif %}
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endmacro %}
+
+{# 1. Tender Overview #}
+{{ render_kv_table(sections.section_1_tender_overview) }}
+
+{# 2. Important Dates #}
+{{ render_kv_table(sections.section_2_important_dates) }}
+
+{# 3. Tender Value #}
+{{ render_kv_table(sections.section_3_tender_value) }}
+
+{# 4. Scope of Work #}
+<div class="fs-section-header">4. {{ sections.section_4_scope_of_work.title }}</div>
+<p class="fs-intro">{{ sections.section_4_scope_of_work.intro }}</p>
+{% if sections.section_4_scope_of_work.bullets %}
+<ul class="fs-list">
+  {% for b in sections.section_4_scope_of_work.bullets %}
+  <li>{{ b }}</li>
+  {% endfor %}
+</ul>
+{% else %}
+<p class="fs-missing">Not Found in Tender Document</p>
+{% endif %}
+
+{# 5. Areas Covered #}
+<div class="fs-section-header">5. {{ sections.section_5_areas_covered.title }}</div>
+<p class="fs-intro">{{ sections.section_5_areas_covered.intro }}</p>
+{% if sections.section_5_areas_covered.rows %}
+<table class="fs-table">
+  <thead>
+    <tr>
+      <th style="width:32%;">{{ sections.section_5_areas_covered.columns[0] }}</th>
+      <th style="width:68%;">{{ sections.section_5_areas_covered.columns[1] }}</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for r in sections.section_5_areas_covered.rows %}
+    <tr>
+      <td class="fs-label-col">{{ r.region }}</td>
+      <td class="fs-val-col">{{ r.coverage }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="fs-missing">Not Found in Tender Document</p>
+{% endif %}
+
+{# 6. Contract Period #}
+<div class="fs-section-header">6. {{ sections.section_6_contract_period.title }}</div>
+<ul class="fs-list">
+  <li>Initial Contract:
+    <ul class="fs-sublist"><li><strong>{{ sections.section_6_contract_period.initial_contract }}</strong></li></ul>
+  </li>
+  <li>Extendable:
+    <ul class="fs-sublist"><li><strong>{{ sections.section_6_contract_period.extendable }}</strong></li></ul>
+  </li>
+  <li>Maximum Period:
+    <ul class="fs-sublist"><li><strong>{{ sections.section_6_contract_period.maximum_period }}</strong></li></ul>
+  </li>
+</ul>
+{% if sections.section_6_contract_period.note %}
+<p class="fs-intro">{{ sections.section_6_contract_period.note }}</p>
+{% endif %}
+
+{# 7. Award Criteria #}
+<div class="fs-section-header">7. {{ sections.section_7_award_criteria.title }}</div>
+<p class="fs-intro">{{ sections.section_7_award_criteria.intro }}</p>
+{% if sections.section_7_award_criteria.bullets %}
+<ul class="fs-list">
+  {% for b in sections.section_7_award_criteria.bullets %}
+  <li>{{ b }}</li>
+  {% endfor %}
+</ul>
+{% else %}
+<p class="fs-missing">Not Found in Tender Document</p>
+{% endif %}
+
+{# 08. Performance Guarantee #}
+{{ render_kv_table(sections.section_8_performance_guarantee) }}
+
+{# 09. Bid Validity #}
+<div class="fs-section-header">09. {{ sections.section_9_bid_validity.title }}</div>
+<p class="fs-intro"><strong>{{ sections.section_9_bid_validity.value }}</strong></p>
+
+{# 10. Warranty #}
+<div class="fs-section-header">10. {{ sections.section_10_warranty.title }}</div>
+<p class="fs-intro">{{ sections.section_10_warranty.intro }}</p>
+{% if sections.section_10_warranty.bullets %}
+<ul class="fs-list">
+  {% for b in sections.section_10_warranty.bullets %}
+  <li>{{ b }}</li>
+  {% endfor %}
+</ul>
+{% else %}
+<p class="fs-missing">Not Found in Tender Document</p>
+{% endif %}
+
+{# 11. Risk Points #}
+<div class="fs-section-header">11. {{ sections.section_11_risk_points.title }}</div>
+{% if sections.section_11_risk_points.bullets %}
+<ul class="fs-list">
+  {% for rk in sections.section_11_risk_points.bullets %}
+  <li>
+    {{ rk.text }}
+    {% if rk.source_page %}<span class="badge-pg">Pg {{ rk.source_page }}</span>{% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% else %}
+<p class="fs-missing">Not Found in Tender Document</p>
+{% endif %}
+
+{# 12. Opportunity Assessment #}
+<div class="fs-section-header">12. {{ sections.section_12_opportunity_assessment.title }}</div>
+<ul class="fs-list">
+  <li><span class="fs-headline-risk">{{ sections.section_12_opportunity_assessment.headline }}</span></li>
+</ul>
+{% if sections.section_12_opportunity_assessment.attention_areas %}
+<div class="fs-subheading">Key Attention Areas</div>
+<ul class="fs-list">
+  {% for a in sections.section_12_opportunity_assessment.attention_areas %}
+  <li>{{ a }}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+
+</body>
+</html>

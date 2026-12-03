@@ -242,6 +242,7 @@ class TenderDocumentIndex:
     def __init__(self, signature: str, records: List[PageRecord]) -> None:
         self.signature = signature
         self.records = records
+        self.canonical_evidence: Optional[Any] = None
         self.lower_texts: List[str] = []
         self.lines_per_page: List[List[str]] = []
         self.term_to_pages: Dict[str, List[int]] = defaultdict(list)

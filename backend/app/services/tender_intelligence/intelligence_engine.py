@@ -451,7 +451,10 @@ class TenderIntelligenceEngine:
             processing_progress_tracker.update_stage(
                 task_id, "evaluating_commercial", "Evaluating commercial and financial conditions...", status="running"
             )
-        commercial_obj, legal_obj = extract_commercial_and_legal(records, index, anchors)
+        commercial_anchors = dict(anchors or {})
+        if overview_obj.tender_fee and not commercial_anchors.get("tender_fee"):
+            commercial_anchors["tender_fee"] = overview_obj.tender_fee
+        commercial_obj, legal_obj = extract_commercial_and_legal(records, index, commercial_anchors)
         t_extraction = round(time.time() - t_ext_start, 3)
 
         # Stage 2: Advanced Intelligent 6-Category Compliance Matrix & Readiness Assessment

@@ -1,0 +1,652 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MYGPT — Personal AI Assistant for I-Bid Administrators</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <style>
+    :root {
+      --bg-dark: #0f172a;
+      --card-bg: #1e293b;
+      --card-border: #334155;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --accent: #0ea5e9;
+      --text-main: #f8fafc;
+      --text-muted: #94a3b8;
+      --success: #10b981;
+      --warning: #f59e0b;
+      --danger: #ef4444;
+      --purple: #8b5cf6;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    body { background-color: var(--bg-dark); color: var(--text-main); display: flex; height: 100vh; overflow: hidden; }
+
+    /* Sidebar Navigation */
+    .sidebar { width: 260px; background-color: #090d16; border-right: 1px solid var(--card-border); display: flex; flex-direction: column; padding: 20px 16px; flex-shrink: 0; }
+    .logo-container { display: flex; align-items: center; gap: 12px; margin-bottom: 28px; padding: 0 8px; }
+    .logo-icon { width: 36px; height: 36px; background: linear-gradient(135deg, var(--primary), var(--purple)); border-radius: 8px; display: flex; align-items: center; justify-content: center; font-weight: bold; font-size: 18px; color: white; }
+    .logo-text h1 { font-size: 16px; font-weight: 700; color: white; }
+    .logo-text span { font-size: 11px; color: var(--accent); letter-spacing: 0.5px; text-transform: uppercase; font-weight: 600; }
+
+    .nav-menu { display: flex; flex-direction: column; gap: 6px; flex: 1; }
+    .nav-btn { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 8px; color: var(--text-muted); background: transparent; border: none; font-size: 14px; font-weight: 500; cursor: pointer; transition: all 0.2s; text-align: left; }
+    .nav-btn:hover { background-color: rgba(255, 255, 255, 0.05); color: var(--text-main); }
+    .nav-btn.active { background-color: rgba(59, 130, 246, 0.15); color: var(--primary); font-weight: 600; border-left: 3px solid var(--primary); }
+    .nav-btn i { width: 18px; text-align: center; font-size: 16px; }
+
+    .badge-count { margin-left: auto; background-color: var(--danger); color: white; font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 12px; }
+
+    .sidebar-footer { padding: 12px 8px; border-top: 1px solid var(--card-border); font-size: 12px; color: var(--text-muted); display: flex; align-items: center; gap: 8px; }
+    .status-dot { width: 8px; height: 8px; background-color: var(--success); border-radius: 50%; box-shadow: 0 0 8px var(--success); }
+
+    /* Main Content Area */
+    .main-container { flex: 1; display: flex; flex-direction: column; overflow: hidden; background-color: var(--bg-dark); }
+    .topbar { height: 60px; border-bottom: 1px solid var(--card-border); display: flex; align-items: center; justify-content: space-between; padding: 0 28px; background-color: #0b1120; }
+    .topbar-title { font-size: 18px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
+    .topbar-badge { font-size: 11px; background-color: rgba(14, 165, 233, 0.15); color: var(--accent); padding: 4px 10px; border-radius: 20px; font-weight: 600; border: 1px solid rgba(14, 165, 233, 0.3); }
+
+    .content-area { flex: 1; overflow-y: auto; padding: 28px; }
+
+    /* Sections */
+    .tab-section { display: none; }
+    .tab-section.active { display: block; animation: fadeIn 0.25s ease-in-out; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+
+    /* KPI Cards */
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 18px; margin-bottom: 28px; }
+    .kpi-card { background-color: var(--card-bg); border: 1px solid var(--card-border); border-radius: 12px; padding: 20px; display: flex; align-items: center; justify-content: space-between; }
+    .kpi-info h4 { font-size: 13px; color: var(--text-muted); font-weight: 500; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.5px; }
+    .kpi-info .kpi-num { font-size: 26px; font-weight: 700; color: white; }
+    .kpi-icon { width: 48px; height: 48px; border-radius: 10px; display: flex; align-items: center; justify-content: center; font-size: 22px; }
+
+    /* Chat Section */
+    .chat-container { display: flex; flex-direction: column; height: calc(100vh - 160px); background-color: var(--card-bg); border: 1px solid var(--card-border); border-radius: 12px; overflow: hidden; }
+    .chat-messages { flex: 1; overflow-y: auto; padding: 24px; display: flex; flex-direction: column; gap: 18px; }
+    .chat-msg { display: flex; gap: 14px; max-width: 85%; }
+    .chat-msg.user { align-self: flex-end; flex-direction: row-reverse; }
+    .chat-avatar { width: 36px; height: 36px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 14px; flex-shrink: 0; font-weight: bold; }
+    .chat-msg.assistant .chat-avatar { background: linear-gradient(135deg, var(--primary), var(--purple)); color: white; }
+    .chat-msg.user .chat-avatar { background-color: #475569; color: white; }
+    .chat-bubble { padding: 16px 20px; border-radius: 12px; font-size: 14px; line-height: 1.6; }
+    .chat-msg.assistant .chat-bubble { background-color: #0b1120; border: 1px solid var(--card-border); color: #e2e8f0; }
+    .chat-msg.user .chat-bubble { background-color: var(--primary); color: white; border-top-right-radius: 2px; }
+
+    .citation-tag { display: inline-block; background-color: rgba(59, 130, 246, 0.15); border: 1px solid rgba(59, 130, 246, 0.3); color: #93c5fd; font-size: 11px; padding: 2px 8px; border-radius: 4px; margin-top: 8px; margin-right: 6px; }
+
+    .chat-input-bar { padding: 16px 20px; background-color: #0b1120; border-top: 1px solid var(--card-border); display: flex; gap: 12px; align-items: center; }
+    .chat-input-bar input { flex: 1; background-color: var(--card-bg); border: 1px solid var(--card-border); border-radius: 8px; padding: 12px 16px; color: white; font-size: 14px; outline: none; }
+    .chat-input-bar input:focus { border-color: var(--primary); }
+    .chat-input-bar button { background-color: var(--primary); color: white; border: none; padding: 12px 20px; border-radius: 8px; font-weight: 600; cursor: pointer; transition: background 0.2s; display: flex; align-items: center; gap: 8px; }
+    .chat-input-bar button:hover { background-color: var(--primary-hover); }
+
+    .suggestion-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; padding: 0 4px; }
+    .chip { background-color: rgba(255, 255, 255, 0.05); border: 1px solid var(--card-border); color: var(--text-muted); font-size: 12px; padding: 6px 14px; border-radius: 20px; cursor: pointer; transition: all 0.2s; }
+    .chip:hover { background-color: rgba(59, 130, 246, 0.15); border-color: var(--primary); color: var(--text-main); }
+
+    /* Tables and Cards */
+    .section-card { background-color: var(--card-bg); border: 1px solid var(--card-border); border-radius: 12px; padding: 24px; margin-bottom: 24px; }
+    .section-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+    .section-header h3 { font-size: 17px; font-weight: 600; color: white; display: flex; align-items: center; gap: 10px; }
+
+    .data-table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
+    .data-table th { background-color: #0b1120; padding: 12px 14px; font-weight: 600; color: var(--text-muted); border-bottom: 1px solid var(--card-border); }
+    .data-table td { padding: 14px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #cbd5e1; vertical-align: top; }
+    .data-table tr:hover td { background-color: rgba(255, 255, 255, 0.02); }
+
+    /* Badges */
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 20px; font-size: 11px; font-weight: 600; }
+    .badge-exact { background-color: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
+    .badge-potential { background-color: rgba(59, 130, 246, 0.15); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.3); }
+    .badge-partial { background-color: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3); }
+    .badge-nomatch { background-color: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); }
+
+    .deadline-card { background-color: #0b1120; border-left: 4px solid var(--danger); border-radius: 8px; padding: 16px; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; }
+    .deadline-card.tomorrow { border-left-color: var(--warning); }
+    .deadline-card.upcoming { border-left-color: var(--primary); }
+    .deadline-card.expired { border-left-color: var(--text-muted); opacity: 0.7; }
+
+    .selector-bar { display: flex; gap: 14px; margin-bottom: 20px; align-items: center; }
+    .selector-bar select { background-color: #0b1120; border: 1px solid var(--card-border); color: white; padding: 10px 14px; border-radius: 8px; font-size: 14px; outline: none; min-width: 350px; }
+    .selector-bar button { background-color: var(--primary); color: white; border: none; padding: 10px 20px; border-radius: 8px; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 8px; }
+
+    pre { white-space: pre-wrap; font-family: inherit; }
+  </style>
+</head>
+<body>
+
+  <!-- Sidebar -->
+  <div class="sidebar">
+    <div class="logo-container">
+      <div class="logo-icon"><i class="fa-solid fa-brain"></i></div>
+      <div class="logo-text">
+        <h1>MYGPT Assistant</h1>
+        <span>I-Bid Personal AI</span>
+      </div>
+    </div>
+
+    <div class="nav-menu">
+      <button class="nav-btn active" onclick="switchTab('home')">
+        <i class="fa-solid fa-house"></i> Assistant Home
+      </button>
+      <button class="nav-btn" onclick="switchTab('chat')">
+        <i class="fa-solid fa-comments"></i> Ask I-Bid Q&A
+      </button>
+      <button class="nav-btn" onclick="switchTab('tender')">
+        <i class="fa-solid fa-bullseye"></i> Tender Intelligence
+      </button>
+      <button class="nav-btn" onclick="switchTab('deadlines')">
+        <i class="fa-solid fa-clock"></i> Deadline Radar
+        <span class="badge-count" id="today-badge">1</span>
+      </button>
+      <button class="nav-btn" onclick="switchTab('oems')">
+        <i class="fa-solid fa-building"></i> OEM Directory
+      </button>
+    </div>
+
+    <div class="sidebar-footer">
+      <div class="status-dot"></div>
+      <span>Connected: I-Bid Secure API</span>
+    </div>
+  </div>
+
+  <!-- Main Container -->
+  <div class="main-container">
+    <div class="topbar">
+      <div class="topbar-title">
+        <span id="tab-title">Personal AI Assistant Dashboard</span>
+      </div>
+      <div class="topbar-badge">
+        <i class="fa-solid fa-shield-halved"></i> Role: Administrator (Authorized)
+      </div>
+    </div>
+
+    <div class="content-area">
+
+      <!-- Tab 1: Assistant Home -->
+      <div id="tab-home" class="tab-section active">
+        <!-- KPI Cards -->
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-info">
+              <h4>Active Tenders</h4>
+              <div class="kpi-num" id="kpi-tenders">3</div>
+            </div>
+            <div class="kpi-icon" style="background-color: rgba(59, 130, 246, 0.15); color: var(--primary);">
+              <i class="fa-solid fa-file-invoice"></i>
+            </div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-info">
+              <h4>Closing Today</h4>
+              <div class="kpi-num" style="color: var(--danger);" id="kpi-today">1</div>
+            </div>
+            <div class="kpi-icon" style="background-color: rgba(239, 68, 68, 0.15); color: var(--danger);">
+              <i class="fa-solid fa-hourglass-end"></i>
+            </div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-info">
+              <h4>Registered OEMs</h4>
+              <div class="kpi-num" id="kpi-oems">2</div>
+            </div>
+            <div class="kpi-icon" style="background-color: rgba(16, 185, 129, 0.15); color: var(--success);">
+              <i class="fa-solid fa-industry"></i>
+            </div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-info">
+              <h4>Quoted Price History</h4>
+              <div class="kpi-num" id="kpi-quotes">3</div>
+            </div>
+            <div class="kpi-icon" style="background-color: rgba(139, 92, 246, 0.15); color: var(--purple);">
+              <i class="fa-solid fa-tags"></i>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quick Access Actions -->
+        <div class="section-card">
+          <div class="section-header">
+            <h3><i class="fa-solid fa-bolt" style="color: var(--warning);"></i> Quick Administrator Inquiries</h3>
+          </div>
+          <p style="font-size: 14px; color: var(--text-muted); margin-bottom: 16px;">
+            Click any instant question below to launch the conversational assistant with live authorized records:
+          </p>
+          <div class="suggestion-chips">
+            <div class="chip" onclick="askQuick('How many active tenders are available?')"><i class="fa-solid fa-magnifying-glass"></i> How many active tenders are available?</div>
+            <div class="chip" onclick="askQuick('Which tenders are closing this week?')"><i class="fa-solid fa-clock"></i> Which tenders are closing this week?</div>
+            <div class="chip" onclick="askQuick('Show all registered OEMs')"><i class="fa-solid fa-building"></i> Show all registered OEMs</div>
+            <div class="chip" onclick="askQuick('What products did OEM prasnnakumari supply previously?')"><i class="fa-solid fa-boxes-stacked"></i> What products did OEM prasnnakumari supply?</div>
+            <div class="chip" onclick="askQuick('What price did the OEM quote previously for servers?')"><i class="fa-solid fa-indian-rupee-sign"></i> What price was quoted for servers?</div>
+            <div class="chip" onclick="askQuick('Show the important activities in I-Bid')"><i class="fa-solid fa-list-check"></i> Show recent audit activities</div>
+          </div>
+        </div>
+
+        <!-- Today Deadline Warning -->
+        <div class="section-card" style="border-left: 4px solid var(--danger);">
+          <div class="section-header">
+            <h3><i class="fa-solid fa-triangle-exclamation" style="color: var(--danger);"></i> Urgent Deadline Alert (Closing Today)</h3>
+            <button class="chip" style="background-color: var(--danger); color: white; border: none;" onclick="switchTab('deadlines')">View All Deadlines</button>
+          </div>
+          <div id="home-urgent-deadline">
+            <!-- Dynamic Content -->
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Ask I-Bid Q&A (Core Requirement 1) -->
+      <div id="tab-chat" class="tab-section">
+        <div class="chat-container">
+          <div class="chat-messages" id="chat-messages">
+            <div class="chat-msg assistant">
+              <div class="chat-avatar">AI</div>
+              <div class="chat-bubble">
+                <strong>Hello Administrator!</strong> I am your <strong>MYGPT Personal AI Assistant</strong>.<br><br>
+                I can answer your questions using verified, authorized I-Bid records (Tenders, Deadlines, OEMs, Previous Projects, Materials Supplied, and Historical Quoted Prices).<br><br>
+                <em>Try asking a question below or choose a suggestion:</em>
+                <div class="suggestion-chips">
+                  <div class="chip" onclick="askQuick('How many active tenders are available?')">Active Tenders</div>
+                  <div class="chip" onclick="askQuick('Which tenders are closing this week?')">Closing This Week</div>
+                  <div class="chip" onclick="askQuick('Show all registered OEMs')">Registered OEMs</div>
+                  <div class="chip" onclick="askQuick('Show the project history for OEM prasnnakumari')">OEM Supply History</div>
+                  <div class="chip" onclick="askQuick('What price did the OEM quote previously for DB Server?')">Quoted Server Prices</div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="chat-input-bar">
+            <input type="text" id="chat-input" placeholder="Ask about tenders, closing dates, OEMs, past project supplies, or quoted prices..." onkeydown="if(event.key==='Enter') sendChatMessage()">
+            <button onclick="sendChatMessage()"><i class="fa-solid fa-paper-plane"></i> Send</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Tender Intelligence (Core Requirement 2) -->
+      <div id="tab-tender" class="tab-section">
+        <div class="section-card">
+          <div class="section-header">
+            <h3><i class="fa-solid fa-network-wired" style="color: var(--primary);"></i> Tender Requirement → OEM → Project → Quoted Price Intelligence</h3>
+          </div>
+          <p style="font-size: 14px; color: var(--text-muted); margin-bottom: 18px;">
+            Select an authorized tender to perform multi-stage intelligence matching across required Bill of Materials, registered OEMs, previous projects, and historical quotation benchmarks:
+          </p>
+          <div class="selector-bar">
+            <select id="tender-select">
+              <option value="1">WEBEL TECHNOLOGY LIMITED — 2026_WTL_800921_1 (CCTV Surveillance)</option>
+              <option value="2">Tamil Nadu Police Body-Worn Camera System — 010926BWC_1170377a</option>
+              <option value="3">Madhya Pradesh Police SAFE CITY CCTV Project — PDM/PUR/CCTV-41/CCTV</option>
+            </select>
+            <button onclick="runTenderAnalysis()"><i class="fa-solid fa-microchip"></i> Analyze Tender</button>
+          </div>
+
+          <div id="tender-analysis-result">
+            <!-- Results dynamically inserted here -->
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 4: Deadline Radar (Core Requirement 3) -->
+      <div id="tab-deadlines" class="tab-section">
+        <div class="section-card">
+          <div class="section-header">
+            <h3><i class="fa-solid fa-clock-rotate-left" style="color: var(--warning);"></i> Automatic Tender Deadline Intelligence (Asia/Kolkata IST)</h3>
+            <button class="chip" onclick="loadDeadlines()"><i class="fa-solid fa-arrows-rotate"></i> Refresh</button>
+          </div>
+          <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 20px;">
+            Monitors bid submission deadlines, pre-bid meeting times, clarification cutoffs, and technical opening dates, accounting for corrigenda and deadline extensions.
+          </p>
+
+          <h4 style="color: var(--danger); margin-bottom: 12px; font-size: 15px;"><i class="fa-solid fa-circle-exclamation"></i> Closing Today</h4>
+          <div id="deadlines-today"></div>
+
+          <h4 style="color: var(--warning); margin: 24px 0 12px 0; font-size: 15px;"><i class="fa-solid fa-triangle-exclamation"></i> Closing Tomorrow</h4>
+          <div id="deadlines-tomorrow"></div>
+
+          <h4 style="color: var(--primary); margin: 24px 0 12px 0; font-size: 15px;"><i class="fa-solid fa-calendar-days"></i> Upcoming Milestones (Next 14–30 Days)</h4>
+          <div id="deadlines-upcoming"></div>
+
+          <h4 style="color: var(--text-muted); margin: 24px 0 12px 0; font-size: 15px;"><i class="fa-solid fa-check-double"></i> Completed / Expired Milestones</h4>
+          <div id="deadlines-expired"></div>
+        </div>
+      </div>
+
+      <!-- Tab 5: OEM Directory -->
+      <div id="tab-oems" class="tab-section">
+        <div class="section-card">
+          <div class="section-header">
+            <h3><i class="fa-solid fa-building-user" style="color: var(--success);"></i> Registered OEM Vendor Directory</h3>
+          </div>
+          <div id="oem-directory-table"></div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <script>
+    // Tab Switching
+    function switchTab(tabId) {
+      document.querySelectorAll('.tab-section').forEach(el => el.classList.remove('active'));
+      document.querySelectorAll('.nav-btn').forEach(el => el.classList.remove('active'));
+
+      const target = document.getElementById('tab-' + tabId);
+      if (target) target.classList.add('active');
+
+      const btn = Array.from(document.querySelectorAll('.nav-btn')).find(b => b.getAttribute('onclick')?.includes(tabId));
+      if (btn) btn.classList.add('active');
+
+      const titles = {
+        'home': 'Personal AI Assistant Dashboard',
+        'chat': 'Ask I-Bid Administrator Assistant',
+        'tender': 'Tender Intelligence & OEM Matching',
+        'deadlines': 'Tender Deadline Intelligence Radar',
+        'oems': 'Registered OEM Profiles & Catalogs'
+      };
+      document.getElementById('tab-title').innerText = titles[tabId] || 'Personal AI Assistant';
+
+      if (tabId === 'deadlines') loadDeadlines();
+      if (tabId === 'oems') loadOEMs();
+      if (tabId === 'tender') runTenderAnalysis();
+    }
+
+    // Chat Logic
+    async function sendChatMessage() {
+      const input = document.getElementById('chat-input');
+      const text = input.value.trim();
+      if (!text) return;
+
+      appendMessage('user', text);
+      input.value = '';
+
+      const typingId = appendTypingIndicator();
+
+      try {
+        const res = await fetch('/api/assistant/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ question: text, session_id: 'admin_dashboard' })
+        });
+        const data = await res.json();
+        removeTypingIndicator(typingId);
+
+        let html = data.answer.replace(/\n/g, '<br>');
+        if (data.sources && data.sources.length > 0) {
+          html += '<br><div style="margin-top: 10px;"><strong>Sources:</strong><br>';
+          data.sources.forEach(s => {
+            html += `<span class="citation-tag"><i class="fa-solid fa-bookmark"></i> ${s}</span>`;
+          });
+          html += '</div>';
+        }
+        appendMessage('assistant', html);
+      } catch (err) {
+        removeTypingIndicator(typingId);
+        appendMessage('assistant', '<span style="color: var(--danger);">Error communicating with Assistant API: ' + err.message + '</span>');
+      }
+    }
+
+    function appendMessage(role, html) {
+      const c = document.getElementById('chat-messages');
+      const div = document.createElement('div');
+      div.className = `chat-msg ${role}`;
+      div.innerHTML = `
+        <div class="chat-avatar">${role === 'user' ? 'ME' : 'AI'}</div>
+        <div class="chat-bubble">${html}</div>
+      `;
+      c.appendChild(div);
+      c.scrollTop = c.scrollHeight;
+    }
+
+    function appendTypingIndicator() {
+      const c = document.getElementById('chat-messages');
+      const div = document.createElement('div');
+      const id = 'typing-' + Date.now();
+      div.id = id;
+      div.className = 'chat-msg assistant';
+      div.innerHTML = `
+        <div class="chat-avatar">AI</div>
+        <div class="chat-bubble"><i class="fa-solid fa-spinner fa-spin"></i> Consulting authorized I-Bid records...</div>
+      `;
+      c.appendChild(div);
+      c.scrollTop = c.scrollHeight;
+      return id;
+    }
+
+    function removeTypingIndicator(id) {
+      const el = document.getElementById(id);
+      if (el) el.remove();
+    }
+
+    function askQuick(q) {
+      switchTab('chat');
+      document.getElementById('chat-input').value = q;
+      sendChatMessage();
+    }
+
+    // Deadline Intelligence
+    async function loadDeadlines() {
+      try {
+        const res = await fetch('/api/assistant/deadlines?days=30');
+        const data = await res.json();
+
+        renderDeadlineBucket('deadlines-today', data.closing_today, 'today');
+        renderDeadlineBucket('deadlines-tomorrow', data.closing_tomorrow, 'tomorrow');
+        renderDeadlineBucket('deadlines-upcoming', data.upcoming, 'upcoming');
+        renderDeadlineBucket('deadlines-expired', data.expired, 'expired');
+
+        // Update home urgent card
+        if (data.closing_today && data.closing_today.length > 0) {
+          const t = data.closing_today[0];
+          document.getElementById('home-urgent-deadline').innerHTML = `
+            <div style="font-size: 15px; font-weight: 600; color: white;">${t.tender_title} (${t.tender_id})</div>
+            <div style="font-size: 13px; color: #fca5a5; margin-top: 4px;">
+              <i class="fa-solid fa-clock"></i> Deadline: <strong>${t.formatted_time} on ${t.formatted_date} (${t.timezone})</strong>
+            </div>
+            <div style="font-size: 13px; color: var(--text-muted); margin-top: 4px;">${t.notes}</div>
+          `;
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    function renderDeadlineBucket(containerId, list, type) {
+      const el = document.getElementById(containerId);
+      if (!list || list.length === 0) {
+        el.innerHTML = '<div style="color: var(--text-muted); font-size: 13px; font-style: italic; margin-bottom: 12px;">No milestones in this category.</div>';
+        return;
+      }
+      let html = '';
+      list.forEach(item => {
+        html += `
+          <div class="deadline-card ${type}">
+            <div>
+              <div style="font-weight: 600; color: white; font-size: 14px;">${item.tender_title}</div>
+              <div style="font-size: 12px; color: var(--accent); margin-top: 3px;">
+                <i class="fa-solid fa-tag"></i> Tender Ref: ${item.tender_id} | Milestone: <strong>${item.milestone_type}</strong>
+              </div>
+              ${item.is_amended ? `<div style="font-size: 12px; color: #f59e0b; margin-top: 4px;"><i class="fa-solid fa-bell"></i> <strong>Corrigendum:</strong> ${item.amendment_notes}</div>` : ''}
+              <div style="font-size: 12px; color: var(--text-muted); margin-top: 4px;">${item.notes || ''}</div>
+            </div>
+            <div style="text-align: right; min-width: 180px;">
+              <div style="font-size: 14px; font-weight: 700; color: white;">${item.formatted_time}</div>
+              <div style="font-size: 12px; color: var(--text-muted);">${item.formatted_date}</div>
+              <div style="font-size: 10px; color: var(--accent);">${item.timezone}</div>
+            </div>
+          </div>
+        `;
+      });
+      el.innerHTML = html;
+    }
+
+    // Tender Intelligence
+    async function runTenderAnalysis() {
+      const sel = document.getElementById('tender-select');
+      const tenderId = sel ? sel.value : '1';
+      const c = document.getElementById('tender-analysis-result');
+      c.innerHTML = '<div style="text-align: center; padding: 40px; color: var(--text-muted);"><i class="fa-solid fa-spinner fa-spin fa-2x"></i><br><br>Analyzing tender requirements against OEM catalogs, BOM records, and price quotes...</div>';
+
+      try {
+        const res = await fetch('/api/assistant/analyze-tender', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tender_id: tenderId })
+        });
+        const data = await res.json();
+
+        let html = `
+          <div style="background-color: #0b1120; border-radius: 8px; padding: 18px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center;">
+            <div>
+              <div style="font-size: 16px; font-weight: 700; color: white;">${data.tender.title}</div>
+              <div style="font-size: 12px; color: var(--text-muted); margin-top: 4px;">
+                Ref: <strong>${data.tender.tender_id}</strong> | Dept: ${data.tender.department} (${data.tender.state}) | Status: <span class="badge badge-potential">${data.tender.status_name}</span>
+              </div>
+            </div>
+            <div style="text-align: right;">
+              <div style="font-size: 12px; color: var(--text-muted);">Tender Estimated Value: <strong style="color: white;">${data.tender.estimated_value_display}</strong></div>
+              <div style="font-size: 12px; color: var(--text-muted);">Est. Hardware BOM Cost: <strong style="color: var(--success);">${data.total_estimated_hardware_cost_display}</strong></div>
+              <div style="font-size: 11px; color: var(--accent);">Catalog Coverage: <strong>${data.summary.coverage_percentage}%</strong></div>
+            </div>
+          </div>
+
+          <h4 style="color: white; margin-bottom: 14px; font-size: 15px;"><i class="fa-solid fa-link" style="color: var(--primary);"></i> Requirement-to-OEM Matching Intelligence Matrix</h4>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width: 22%;">Tender Requirement</th>
+                <th style="width: 18%;">Matching OEM & Product</th>
+                <th style="width: 14%;">Match Classification</th>
+                <th style="width: 26%;">Previous Project & Supply History</th>
+                <th style="width: 20%;">Historical Quoted Price</th>
+              </tr>
+            </thead>
+            <tbody>
+        `;
+
+        data.matched_matrix.forEach(row => {
+          row.matching_oems.forEach((oem, idx) => {
+            let classBadge = 'badge-potential';
+            if (oem.match_classification === 'Exact match') classBadge = 'badge-exact';
+            if (oem.match_classification === 'Partial match') classBadge = 'badge-partial';
+
+            let prjHtml = '<span style="color: var(--text-muted); font-size: 12px;">No historical project mapped</span>';
+            if (oem.previous_projects && oem.previous_projects.length > 0) {
+              prjHtml = oem.previous_projects.map(p => `
+                <div style="font-size: 12px; margin-bottom: 4px;">
+                  📁 <strong>${p.project_name}</strong> (${p.department})<br>
+                  <span style="color: var(--text-muted);">Supplied: ${p.supplied_material} (${p.supplied_quantity} ${p.supplied_unit})</span>
+                </div>
+              `).join('');
+            }
+
+            let priceHtml = '<span style="color: var(--text-muted); font-size: 12px;">No past quote</span>';
+            if (oem.latest_quoted_price) {
+              priceHtml = `
+                <div style="font-weight: 700; color: #34d399; font-size: 14px;">₹${oem.latest_quoted_price.toLocaleString('en-IN', {minimumFractionDigits: 2})}</div>
+                <div style="font-size: 11px; color: var(--text-muted);">Per ${oem.price_unit}</div>
+                ${oem.estimated_line_cost ? `<div style="font-size: 11px; color: var(--accent); margin-top: 3px;">Total Qty Est: ₹${oem.estimated_line_cost.toLocaleString('en-IN', {minimumFractionDigits: 2})}</div>` : ''}
+              `;
+            }
+
+            html += `
+              <tr>
+                ${idx === 0 ? `<td rowspan="${row.matching_oems.length}" style="background-color: rgba(255,255,255,0.01);">
+                  <strong>${row.tender_requirement}</strong><br>
+                  <span style="font-size: 11px; color: var(--text-muted);">${row.requirement_specs}</span><br>
+                  <span style="font-size: 11px; color: var(--accent);">Required Qty: <strong>${row.quantity} ${row.unit}</strong></span>
+                </td>` : ''}
+                <td>
+                  <strong>${oem.oem_name}</strong> (OId ${oem.oem_id})<br>
+                  <span style="font-size: 12px; color: #93c5fd;"><i class="fa-solid fa-box"></i> ${oem.matching_product}</span><br>
+                  <span style="font-size: 11px; color: var(--text-muted);">${oem.oem_contact}</span>
+                </td>
+                <td>
+                  <span class="badge ${classBadge}">${oem.match_classification}</span><br>
+                  <span style="font-size: 10px; color: var(--text-muted);">${oem.compliance_notes}</span>
+                </td>
+                <td>${prjHtml}</td>
+                <td>${priceHtml}</td>
+              </tr>
+            `;
+          });
+        });
+
+        if (data.unmatched_requirements && data.unmatched_requirements.length > 0) {
+          data.unmatched_requirements.forEach(un => {
+            html += `
+              <tr style="background-color: rgba(239, 68, 68, 0.05);">
+                <td>
+                  <strong>${un.tender_requirement}</strong><br>
+                  <span style="font-size: 11px; color: var(--text-muted);">${un.requirement_specs}</span>
+                </td>
+                <td colspan="4">
+                  <span class="badge badge-nomatch"><i class="fa-solid fa-circle-exclamation"></i> No Registered OEM Match</span>
+                  <span style="font-size: 12px; color: #fca5a5; margin-left: 10px;">${un.reason}</span>
+                </td>
+              </tr>
+            `;
+          });
+        }
+
+        html += `</tbody></table>`;
+        c.innerHTML = html;
+      } catch (err) {
+        c.innerHTML = `<div style="color: var(--danger);">Error running tender intelligence: ${err.message}</div>`;
+      }
+    }
+
+    // OEM Directory
+    async function loadOEMs() {
+      const c = document.getElementById('oem-directory-table');
+      c.innerHTML = '<div style="text-align: center; padding: 20px;"><i class="fa-solid fa-spinner fa-spin"></i> Loading OEM directory...</div>';
+
+      try {
+        const res = await fetch('/api/assistant/oems');
+        const data = await res.json();
+
+        let html = `
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>OEM ID</th>
+                <th>Company Name</th>
+                <th>Contact Details</th>
+                <th>Location</th>
+                <th>Catalog Products</th>
+                <th>Project Supplies</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+        `;
+        data.oems.forEach(o => {
+          const prods = o.products ? o.products.map(p => `<code>${p.name}</code>`).join(' ') : 'None';
+          html += `
+            <tr>
+              <td><strong>#${o.oid}</strong></td>
+              <td><strong>${o.name}</strong></td>
+              <td>${o.mobile}<br><span style="color: var(--text-muted); font-size: 11px;">${o.email}</span></td>
+              <td>${o.address}</td>
+              <td>${prods}</td>
+              <td><span class="badge badge-potential">${o.previous_projects_count} Projects (${o.supplied_materials_count} items)</span></td>
+              <td><span class="badge badge-exact">${o.status_text}</span></td>
+            </tr>
+          `;
+        });
+        html += `</tbody></table>`;
+        c.innerHTML = html;
+      } catch (err) {
+        c.innerHTML = `<div style="color: var(--danger);">${err.message}</div>`;
+      }
+    }
+
+    // Initialize on page load
+    window.addEventListener('DOMContentLoaded', () => {
+      loadDeadlines();
+    });
+  </script>
+</body>
+</html>
+

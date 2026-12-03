@@ -5,6 +5,7 @@ import os
 import sys
 import asyncio
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
 
@@ -20,7 +21,7 @@ from backend.app.core.logging import configure_logging
 configure_logging()
 
 # Import routers
-from backend.app.api.routers import company_ai, tender_v1
+from backend.app.api.routers import company_ai, tender_v1, assistant
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -41,6 +42,7 @@ app.add_middleware(
 # Include routers
 app.include_router(company_ai.router, prefix="/api")
 app.include_router(tender_v1.router, prefix="/api")
+app.include_router(assistant.router, prefix="/api/assistant", tags=["personal-assistant"])
 
 
 @app.get("/")
@@ -51,6 +53,16 @@ async def root():
         "message": "MyGPT Backend Running",
         "version": settings.VERSION,
         "docs": "/docs"
+    }
+
+
+@app.get("/assistant")
+async def assistant_redirect_info():
+    """Confirms that the Personal AI Assistant is integrated directly inside I-Bid."""
+    return {
+        "status": "integrated",
+        "message": "MYGPT Personal AI Assistant is embedded inside the I-Bid Administrator Portal via the persistent floating assistant widget.",
+        "portal_url": "http://localhost/ibid"
     }
 
 

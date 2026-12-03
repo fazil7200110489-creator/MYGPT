@@ -104,7 +104,39 @@ class TenderExtractor:
 
     _DISK_CACHE_DIR = os.path.join("data", "cache", "extractions")
     _MAX_CACHE_ENTRIES = 48
-    _CACHE_VERSION = "v3"
+    _CACHE_VERSION = "v5"
+
+    @staticmethod
+    def _is_valid_org_candidate(val: str) -> bool:
+        """Rejects clauses, dates, turnover sentences, and historical prose from organization candidates."""
+        if not val:
+            return False
+        s = re.sub(r"\s+", " ", val).strip(" .,:;\"'")
+        if len(s) < 5 or len(s) > 130 or "?" in s:
+            return False
+        low = s.lower()
+        if low in ("date", "dates", "n/a", "na", "nil", "none", "not found", "tender", "organization"):
+            return False
+        if re.match(r"^(?:\d+\.|[ivx]+\.|dated?\b|\()", low) or re.match(r"^\d{4}", low):
+            return False
+        bad_phrases = (
+            "came into existence", "shall have", "should have", "must have", "bidder",
+            "average annual turnover", "minimum ", "has been executed", "only in favor",
+            "in favor of", "chief technical examiner", "eligibility", "disqualification",
+            "registered under", "to be ", "will be ", "not less than", "rs.", "inr", "₹",
+            "crore", "lakh", "emd", "earnest money", "per annum", "experience",
+            "certificates", "contact detail", "nameandposition", "final bills", "vouchers",
+            "works and the", "subordinate officers",
+        )
+        if any(bp in low for bp in bad_phrases):
+            return False
+        if s.endswith(".") and len(s.split()) > 10:
+            return False
+        # Must contain at least two alphabetic words (unless it ends with Ltd/Corp/University)
+        alpha_words = re.findall(r"[A-Za-z]{2,}", s)
+        if len(alpha_words) < 2 and not re.search(r"(?:Limited|Corporation|University|Authority|Department|Ministry)$", s, re.I):
+            return False
+        return True
 
     def __init__(self) -> None:
         self._cache_lock = threading.Lock()
@@ -330,10 +362,26 @@ class TenderExtractor:
                     if 3 <= len(lbl) <= 90:
                         pairs.append((lbl, val, f"{lbl} : {val}"))
 
-            # 1. Pipe-delimited table row: "Sl. No | Label | Value" or "Label | Value"
+            # 1. Pipe-delimited table row: "Sl. No | Label | Value" or multi-column "Stage | Start | End"
             if "|" in line:
+                if re.match(r"^\|?\s*-+\s*\|", line):
+                    continue
                 cells = [c.strip() for c in line.split("|") if c.strip()]
-                if len(cells) >= 3 and re.match(r"^\d+\.?$", cells[0]):
+                if len(cells) >= 4 and re.match(r"^\d+\.?$", cells[0]):
+                    # Multi-column schedule table e.g. | Sr. | Dept Stage | Tenderer Stage | Start | Expiry |
+                    stage_parts = [c for c in cells[1:3] if c not in ("-", "—", "NA")]
+                    stage_lbl = " ".join(stage_parts).strip() if stage_parts else cells[1]
+                    date_cells = [c for c in cells[3:] if _DATE_VALUE_RE.search(c)]
+                    if stage_lbl and date_cells:
+                        if len(date_cells) >= 2:
+                            pairs.append((f"{stage_lbl} Start", date_cells[0], line))
+                            pairs.append((f"{stage_lbl} End", date_cells[-1], line))
+                        else:
+                            pairs.append((stage_lbl, date_cells[0], line))
+                    elif stage_lbl and len(cells) >= 3:
+                        val = re.sub(r"^[:|\-–\s]+", "", " | ".join(cells[2:])).strip()
+                        pairs.append((stage_lbl, val, line))
+                elif len(cells) >= 3 and re.match(r"^\d+\.?$", cells[0]):
                     label = cells[1]
                     val = re.sub(r"^[:|\-–\s]+", "", " | ".join(cells[2:])).strip()
                     pairs.append((label, val, line))
@@ -421,7 +469,7 @@ class TenderExtractor:
 
                 # Organization / Department
                 if any(k in ll for k in ("department", "organization", "organisation", "issuing authority", "execution authority", "procuring entity", "company name")) and "tender" not in ll:
-                    if 3 <= len(val) <= 140 and not val.lower().startswith("to be"):
+                    if self._is_valid_org_candidate(val):
                         self._add_candidate(bucket, "department_organization", val, rec, raw_ctx, 0.86)
 
                 # Financial: EMD vs Estimated Value (strict separation!)
@@ -429,7 +477,10 @@ class TenderExtractor:
                     if "exemption" not in ll and "intimation" not in ll:
                         cm = _CURRENCY_VALUE_RE.search(val)
                         if cm:
-                            self._add_candidate(bucket, "bid_emd_value", cm.group(1), rec, raw_ctx, 0.94 + conf_boost, notes=corr_note)
+                            emd_s = cm.group(1).strip()
+                            # Guard against truncated "Rs 1" without unit when full figure is >2 digits
+                            if not re.fullmatch(r"(?:Rs\.?|INR|₹)\s*\d{1,2}", emd_s, re.I):
+                                self._add_candidate(bucket, "bid_emd_value", emd_s, rec, raw_ctx, 0.94 + conf_boost, notes=corr_note)
 
                 if any(k in ll for k in ("estimated tender value", "estimated cost", "estimated value", "put to tender", "approximate value", "project cost", "grand total", "total estimated")) and not any(b in ll for b in ("turnover", "similar", "minimum project", "eligibility")):
                     cm = _CURRENCY_VALUE_RE.search(val)
@@ -481,14 +532,11 @@ class TenderExtractor:
                 for ln in lines[:12]:
                     # Header organization in ALL CAPS or ending with Limited/University/Corporation/Board/Department
                     if (
-                        len(ln) >= 6
-                        and len(ln) <= 95
-                        and not ln.startswith("(")
+                        self._is_valid_org_candidate(ln)
                         and not any(k in ln.lower() for k in ("notice inviting", "section", "page", "tender no", "version", "dated", "e-tender", "list of dates"))
                         and re.search(r"\b(LIMITED|UNIVERSITY|CORPORATION|AUTHORITY|DEPARTMENT|MINISTRY|BOARD|DIRECTORATE|COMMISSIONERATE|INSTITUTE)\b", ln, re.I)
-                        and not ln.endswith(".")
                     ):
-                        self._add_candidate(bucket, "department_organization", ln, rec, ln, 0.83)
+                        self._add_candidate(bucket, "department_organization", ln, rec, ln, 0.85)
 
                     # e.g. "WTL/WBPNB/CCTV/26-27/046 Dated 01-09-2026" or "No.F.TU/FIN/Wi-Fi/Vol-I/2025 Date: 22-10-2026"
                     m_hdr_id = re.search(r"(?:Tender\s+No\.?[:\-]*\s*)?([A-Za-z0-9][A-Za-z0-9./\-]{4,50})\s+(?:Dated?|Date)\s*[:\-]?\s*(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})", ln, re.I)
@@ -516,7 +564,10 @@ class TenderExtractor:
                 snippet = m_emd.group(0)
                 if "exemption" in snippet.lower() or "intimation" in snippet.lower():
                     continue
-                self._add_candidate(bucket, "bid_emd_value", m_emd.group(1), rec, snippet, 0.91 + conf_boost, notes=corr_note)
+                emd_s = m_emd.group(1).strip()
+                if re.fullmatch(r"(?:Rs\.?|INR|₹)\s*\d{1,2}", emd_s, re.I):
+                    continue
+                self._add_candidate(bucket, "bid_emd_value", emd_s, rec, snippet, 0.91 + conf_boost, notes=corr_note)
 
             for m_est in re.finditer(
                 r"(?:estimated\s+(?:tender\s+)?(?:cost|value)|project\s+(?:cost|value)|work\s+value|put\s+to\s+tender)[^.\n]{0,70}?\b((?:Rs\.?|INR|₹)\s*[\d,]+(?:\.\d+)?(?:\s*/-)?(?:\s*(?:Lakh|Lakhs|Lac|Lacs|Crore|Crores))?(?:\s*\([^)]+\))?)",
@@ -864,6 +915,66 @@ class TenderExtractor:
             summary = _build_deterministic_summary(records, bucket)
 
         t_val0 = time.perf_counter()
+
+        # Layer 1 Canonical Evidence Enrichment for 25-Field bucket
+        ce = getattr(index, "canonical_evidence", None)
+        if ce is None and use_llm and records:
+            try:
+                from backend.app.services.document_understanding.document_understanding_service import document_understanding_service
+                primary_doc = documents[0] if documents else {}
+                doc_id = str(primary_doc.get("document_id") or primary_doc.get("id") or "doc_primary")
+                primary_fname = str(primary_doc.get("filename") or primary_doc.get("original_filename") or (records[0].filename if records else "tender.pdf"))
+                ce = document_understanding_service.understand_document(doc_id, primary_fname, records)
+                index.canonical_evidence = ce
+            except Exception as e:
+                logger.warning(f"Layer 1 Document Understanding failed in TenderExtractor: {e}")
+
+        if ce:
+            rec_by_page = {r.page_number: r for r in records}
+            default_rec = records[0] if records else None
+
+            for req in ce.all_requirements:
+                if req.status.value != "VERIFIED" or not req.extracted_value:
+                    continue
+                rec = rec_by_page.get(req.source_page_number, default_rec)
+                if not rec:
+                    continue
+                cat_name = req.requirement_category.value
+                val = req.extracted_value
+                meaning = (req.interpreted_meaning or "").lower()
+
+                target_field = None
+                if "Earnest Money" in cat_name or "emd" in meaning:
+                    target_field = "bid_emd_value"
+                elif "Tender Fee" in cat_name or "cost of tender" in meaning:
+                    target_field = "tender_fee"
+                elif "Performance Bank Guarantee" in cat_name or "pbg" in meaning or "security deposit" in meaning:
+                    target_field = "performance_guarantee"
+                elif "Submission Deadline" in cat_name or "submission end" in meaning:
+                    target_field = "bid_submission_end"
+                elif "Bid Opening" in cat_name or "opening date" in meaning:
+                    target_field = "bid_opening_date"
+                elif "Pre-Bid Meeting" in cat_name or "pre-bid" in meaning:
+                    target_field = "pre_bid_meeting_date"
+                elif "Turnover" in cat_name or "turnover" in meaning:
+                    target_field = "financial_criteria_turnover"
+                elif "Experience" in cat_name or "past experience" in meaning or "similar work" in meaning:
+                    target_field = "eligibility_criteria_past_experience"
+
+                if target_field:
+                    existing = bucket.get(target_field) or []
+                    has_verified = any(c.status == "VERIFIED" for c in existing)
+                    if not existing or not has_verified:
+                        self._add_candidate(
+                            bucket,
+                            target_field,
+                            val,
+                            rec,
+                            req.original_text,
+                            0.95,
+                            notes="Grounding verified by Layer 1 Document Understanding Engine",
+                            status="VERIFIED",
+                        )
 
         # Resolve every one of the 25 required schema fields
         basic_out: Dict[str, TenderFieldEvidence] = {}

@@ -128,9 +128,10 @@ class DeadlineIntelligenceService:
         """Convenience method returning tenders closing tomorrow."""
         return self.get_deadline_overview(days_ahead=2).get("closing_tomorrow", [])
 
-    def get_upcoming_deadlines(self, days: int = 30) -> List[Dict[str, Any]]:
+    def get_upcoming_deadlines(self, days: int = 30, days_ahead: Optional[int] = None) -> List[Dict[str, Any]]:
         """Convenience method returning upcoming active tender deadlines."""
-        return self.get_deadline_overview(days_ahead=days).get("upcoming", [])
+        effective_days = days_ahead if days_ahead is not None else days
+        return self.get_deadline_overview(days_ahead=effective_days).get("upcoming", [])
 
     def get_expired_deadlines(self) -> List[Dict[str, Any]]:
         """Convenience method returning expired deadlines."""

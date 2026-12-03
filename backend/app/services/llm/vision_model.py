@@ -122,6 +122,72 @@ class VisionModel:
         """Checks if both model and mmproj files exist."""
         return model_registry.is_available(VISION_MODEL) or self._llm is not None
 
+    def unload(self) -> None:
+        """Safely unloads Qwen2-VL and mmproj from RAM before loading Gemma."""
+        import gc
+        import psutil
+        if self._llm is not None:
+            try:
+                if hasattr(self._llm, "close"):
+                    self._llm.close()
+            except Exception as e:
+                logger.debug(f"VisionModel close warning: {e}")
+            self._llm = None
+        if self._chat_handler is not None:
+            self._chat_handler = None
+        self._load_attempted = False
+        gc.collect()
+        try:
+            desc = model_registry.get_model(VISION_MODEL)
+            if desc:
+                desc.status = "unloaded"
+                desc.loaded = False
+            rss = round(psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024), 1)
+            logger.info(f"[VISION_MODEL] Unloaded Qwen2-VL-2B cleanly (rss_mb={rss})")
+        except Exception:
+            pass
+
+    def analyze_page_json(
+        self,
+        image_path_or_bytes: Any,
+        prompt: str,
+        system_prompt: str,
+        max_tokens: int = 512,
+    ) -> Dict[str, Any]:
+        """Runs structured page-level visual understanding returning text + latency/error metadata."""
+        image_url = self._prepare_image_url(image_path_or_bytes)
+        if not image_url:
+            return {"ok": False, "text": "", "latency_seconds": 0.0, "error": "Invalid image data"}
+
+        if not self._ensure_loaded() or self._llm is None:
+            return {"ok": False, "text": "", "latency_seconds": 0.0, "error": "Vision model unavailable"}
+
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ],
+            },
+        ]
+        t0 = time.time()
+        try:
+            response = self._llm.create_chat_completion(
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=0.1,
+                stop=["<|im_end|>", "<|endoftext|>"],
+            )
+            elapsed = round(time.time() - t0, 3)
+            text = (response.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
+            return {"ok": True, "text": text, "latency_seconds": elapsed, "error": None}
+        except Exception as e:
+            elapsed = round(time.time() - t0, 3)
+            logger.error(f"[VISION_MODEL] Page JSON analysis error: {e}")
+            return {"ok": False, "text": "", "latency_seconds": elapsed, "error": str(e)}
+
     def analyze_image(
         self,
         image_path_or_bytes: Any,

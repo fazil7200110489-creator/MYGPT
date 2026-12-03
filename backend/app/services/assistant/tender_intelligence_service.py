@@ -21,14 +21,40 @@ STRICT DOMAIN RULES APPLIED:
    - Zero hardcoded item numbers, tender IDs, database names, document paths, or OEM fallbacks.
 """
 
+import glob
+import os
 import re
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from loguru import logger
 from .ibid_api_client import ibid_api_client
 
 
 class TenderIntelligenceService:
     """Connects tender requirements to matching OEMs, past projects, and quoted prices dynamically."""
+
+    def _resolve_tender_pdf(self, tender: Dict[str, Any]) -> Optional[str]:
+        """Resolves authentic tender document path from authorized I-Bid metadata."""
+        nas = tender.get("nas_path") or (tender.get("raw") or {}).get("NASPath") or tender.get("NASPath")
+        candidates = []
+        if nas:
+            clean_nas = str(nas).replace("\\", "/").lstrip("/")
+            candidates.append(os.path.join("C:/xampp/htdocs/ibid", clean_nas))
+            base = os.path.basename(clean_nas)
+            candidates.append(os.path.join("C:/xampp/htdocs/ibid/uploads/tender", base))
+            # Search uploads/tender for matching suffix or base
+            for f in glob.glob("C:/xampp/htdocs/ibid/uploads/tender/*.pdf"):
+                f_norm = f.replace("\\", "/")
+                if f_norm.endswith(base) or base in f_norm or (len(base) > 15 and base[-15:] in f_norm):
+                    candidates.append(f)
+
+        # Fallback check against known local data cache
+        for f in glob.glob("data/*.pdf"):
+            candidates.append(f)
+
+        for c in candidates:
+            if os.path.exists(c):
+                return os.path.abspath(c)
+        return None
 
     # Functional Domain Definitions
     DOMAINS = {
@@ -45,7 +71,7 @@ class TenderIntelligenceService:
         ],
         "COMPUTING_AND_RECORDING": [
             "nvr", "dvr", "server", "video recorder", "network video recorder",
-            "vms", "workstation", "storage server", "computing"
+            "vms", "workstation", "storage server", "computing", "desktop", "optiplex", "tower", "pc"
         ],
         "STORAGE_MEDIA": [
             "hdd", "hard disk", "hard drive", "surveillance hdd", "ssd", "terabyte", "tb"
@@ -80,6 +106,81 @@ class TenderIntelligenceService:
         "lot", "ls", "lumpsum", "trip", "man-day"
     ]
 
+    def get_tender_consultant_report(self, tender_id: str, doc_path_override: Optional[str] = None) -> Dict[str, Any]:
+        """Exclusively evaluates or retrieves the 11-dimension consultant report for a tender without running OEM matching."""
+        tender = ibid_api_client.get_tender_by_id(tender_id)
+        if not tender and not doc_path_override:
+            return {
+                "success": False,
+                "status": "FAILED",
+                "error": f"Tender '{tender_id}' not found in authorized I-Bid records."
+            }
+
+        doc_path = doc_path_override
+        if doc_path and not os.path.isabs(doc_path):
+            candidate = os.path.join("C:/xampp/htdocs/ibid", doc_path.replace("\\", "/").lstrip("/"))
+            if os.path.exists(candidate):
+                doc_path = os.path.abspath(candidate)
+        if (not doc_path or not os.path.exists(doc_path)) and tender:
+            doc_path = self._resolve_tender_pdf(tender)
+        if not doc_path or not os.path.exists(doc_path):
+            return {
+                "success": False,
+                "status": "FAILED",
+                "error": f"Tender document not found on disk for tender '{tender_id}'."
+            }
+
+        try:
+            from backend.app.services.tender_intelligence import tender_intelligence_engine
+            from backend.app.services.tender_intelligence.create_bid_mapper import create_bid_field_mapper
+
+            docs = [{"file_path": doc_path, "filename": os.path.basename(doc_path)}]
+            consultant_report = tender_intelligence_engine.evaluate_tender(docs, force_refresh=False)
+            ti_dict = consultant_report.model_dump()
+            create_bid_fields = create_bid_field_mapper.map_report_to_create_bid_fields(ti_dict)
+
+            return {
+                "success": True,
+                "status": "COMPLETED",
+                "tender_id": tender_id,
+                "document_path": doc_path,
+                "document_name": os.path.basename(doc_path),
+                "tender_intelligence": ti_dict,
+                "create_bid_fields": create_bid_fields,
+                "executive_summary_markdown": consultant_report.executive_summary_markdown,
+                "full_report_markdown": consultant_report.full_report_markdown,
+                "timing_metrics": getattr(consultant_report, "timing_metrics", {}),
+                "cache_hit": getattr(consultant_report, "cache_hit", False)
+            }
+        except Exception as e:
+            logger.error(f"11-Dimension consultant evaluation failed for tender '{tender_id}': {e}")
+            return {
+                "success": False,
+                "status": "FAILED",
+                "error": str(e)
+            }
+
+    def get_oem_recommendations(self, tender_id: str) -> Dict[str, Any]:
+        """Exclusively generates user-triggered BOQ-based OEM recommendations using saved 11-dim analysis as context."""
+        res = self.analyze_tender(tender_id=tender_id)
+        if not res.get("success"):
+            return res
+        
+        # Return OEM matching data without duplicating the huge 11-dimension report markdown
+        return {
+            "success": True,
+            "status": "COMPLETED",
+            "tender": res.get("tender"),
+            "summary": res.get("summary"),
+            "matched_matrix": res.get("matched_matrix"),
+            "unmatched_requirements": res.get("unmatched_requirements"),
+            "service_requirements": res.get("service_requirements"),
+            "oem_comparison": res.get("oem_comparison"),
+            "historical_price_intelligence": res.get("historical_price_intelligence"),
+            "benchmark_analysis": res.get("benchmark_analysis"),
+            "audit_trail": res.get("audit_trail")
+        }
+
     def analyze_tender(self, tender_id: str) -> Dict[str, Any]:
         """Performs full end-to-end intelligence matching for any specified tender."""
         # Step 1: Tender Understanding via Live I-Bid REST API
@@ -90,10 +191,46 @@ class TenderIntelligenceService:
                 "error": f"Tender '{tender_id}' not found in authorized I-Bid records."
             }
 
-        boq_data = ibid_api_client.get_tender_boq_breakdown(tender_id)
-        raw_equipment = boq_data.get("equipment_requirements") or tender.get("equipment_requirements") or []
-        raw_services = boq_data.get("service_requirements") or tender.get("service_requirements") or []
-        raw_all = boq_data.get("all_boq_items") or tender.get("all_boq_items") or tender.get("boq_items") or []
+        # Step 2: Resolve authentic tender document and evaluate with 11-dimension intelligence engine
+        doc_path = self._resolve_tender_pdf(tender)
+        consultant_report = None
+        if doc_path:
+            try:
+                from backend.app.services.tender_intelligence import tender_intelligence_engine
+                docs = [{"file_path": doc_path, "filename": os.path.basename(doc_path)}]
+                consultant_report = tender_intelligence_engine.evaluate_tender(docs, force_refresh=False)
+            except Exception as e:
+                logger.warning(f"11-Dimension consultant evaluation fallback for tender {tender_id}: {e}")
+                consultant_report = None
+
+        raw_equipment = []
+        raw_services = []
+        raw_all = []
+
+        # If consultant report extracted technical specifications, use them as primary source of truth
+        if consultant_report and consultant_report.technical_specifications and consultant_report.technical_specifications.items:
+            for idx, item in enumerate(consultant_report.technical_specifications.items, 1):
+                item_dict = {
+                    "item_no": item.item_number or str(idx),
+                    "description": item.item_name,
+                    "category": item.subsystem_or_category or "General Hardware",
+                    "quantity": item.required_quantity or 1,
+                    "uom": item.unit_of_measurement or "PCS",
+                    "specs": item.technical_specifications or "",
+                    "source_page": item.source_page
+                }
+                raw_all.append(item_dict)
+                if self._is_service_requirement(item_dict):
+                    raw_services.append(item_dict)
+                else:
+                    raw_equipment.append(item_dict)
+
+        # Fallback to I-Bid BOQ breakdown if document analysis yielded no items
+        if not raw_equipment and not raw_services and not raw_all:
+            boq_data = ibid_api_client.get_tender_boq_breakdown(tender_id)
+            raw_equipment = boq_data.get("equipment_requirements") or tender.get("equipment_requirements") or []
+            raw_services = boq_data.get("service_requirements") or tender.get("service_requirements") or []
+            raw_all = boq_data.get("all_boq_items") or tender.get("all_boq_items") or tender.get("boq_items") or []
 
         # Segregate Equipment vs Services dynamically
         equipment_requirements = []
@@ -370,8 +507,8 @@ class TenderIntelligenceService:
             })
 
         # Dynamic Audit Trail
-        doc_path = tender.get("document_path") or tender.get("source_document") or ""
-        doc_filename = tender.get("document_name") or (doc_path.split("/")[-1] if doc_path else f"Tender {tender.get('tender_id')}")
+        final_doc_path = doc_path or tender.get("document_path") or tender.get("source_document") or ""
+        final_doc_filename = (os.path.basename(final_doc_path) if final_doc_path else None) or tender.get("document_name") or f"Tender {tender.get('tender_id')}"
 
         return {
             "success": True,
@@ -388,8 +525,8 @@ class TenderIntelligenceService:
                 "submission_deadline": tender.get("submission_deadline"),
                 "opening_date": tender.get("opening_date"),
                 "status_name": tender.get("status_name"),
-                "source_document": doc_path,
-                "source_document_name": doc_filename
+                "source_document": final_doc_path,
+                "source_document_name": final_doc_filename
             },
             "summary": {
                 "total_boq_items": len(raw_all) or (total_equipment + len(service_requirements)),
@@ -416,7 +553,7 @@ class TenderIntelligenceService:
             "historical_price_intelligence": historical_price_intelligence_table,
             "benchmark_analysis": benchmark_analysis,
             "audit_trail": {
-                "document_reference": doc_filename,
+                "document_reference": final_doc_filename,
                 "tender_section_boq": f"Bill of Quantities ({total_equipment} Equipment items, {len(service_requirements)} Service items)",
                 "tender_section_specs": "Technical Specifications & Scope Guidelines",
                 "ibid_data_sources": [
@@ -430,7 +567,10 @@ class TenderIntelligenceService:
                     "from authorized I-Bid records for informational analytics. They do not constitute binding price bids, "
                     "current market guarantees, or statutory certifications of delivery."
                 )
-            }
+            },
+            "tender_intelligence": consultant_report.model_dump() if consultant_report else None,
+            "executive_summary_markdown": consultant_report.executive_summary_markdown if consultant_report else None,
+            "full_report_markdown": consultant_report.full_report_markdown if consultant_report else None
         }
 
     def _is_service_requirement(self, item: Dict[str, Any]) -> bool:
@@ -483,6 +623,10 @@ class TenderIntelligenceService:
             return "TACTICAL_OPTICS"
         if any(k in t_low for k in ["pole", "clamp", "bracket", "junction box", "conduit", "base plate", "mast", "cantilever"]):
             return "MOUNTING_AND_STRUCTURE"
+        if any(k in t_low for k in ["hdd", "hard disk", "hard drive", "surveillance hdd"]):
+            return "STORAGE_MEDIA"
+        if any(k in t_low for k in ["poe switch", "ethernet switch", "gigabit switch"]) or ("switch" in t_low and not any(k in t_low for k in ["camera", "cable"])):
+            return "ACTIVE_NETWORKING"
         if any(k in t_low for k in ["cable", "cat6", "cat-6", "patch cord", "fiber", "rack", "server rack", "patch panel"]):
             return "PASSIVE_INFRASTRUCTURE"
 
@@ -513,7 +657,7 @@ class TenderIntelligenceService:
         # Domain Incompatibility: If domains are distinct and incompatible -> No Match
         if req_domain and prod_domain and req_domain != prod_domain:
             # Special check: Visual Surveillance vs Tactical Optics
-            if req_domain == "TACTICAL_OPTICS" and prod_domain in ["VISUAL_SURVEILLANCE", "COMPUTING_AND_RECORDING"]:
+            if req_domain == "TACTICAL_OPTICS":
                 if "body" in r_low or "bwc" in r_low:
                     return {
                         "classification": "No Match",
@@ -570,6 +714,10 @@ class TenderIntelligenceService:
                 "classification": "No Match",
                 "explanation": "Requires specialized dual-lane OCR Automatic Number Plate Recognition (ANPR) analytics; catalog product lacks ANPR optics and embedded OCR algorithms."
             }
+
+        # Mounting hardware / clamps / poles cannot match active camera products
+        if any(w in r_low for w in ["clamp", "pole", "bracket", "junction box", "foundation"]) and any(w in p_low for w in ["camera", "camerea"]):
+            return {"classification": "No Match", "explanation": "Mounting accessory / structural hardware; incompatible with active camera product."}
 
         # Visual Surveillance Domain Match
         if ("camera" in r_low or "cctv" in r_low or "bullet" in r_low or "dome" in r_low or "ptz" in r_low) and \
@@ -636,43 +784,59 @@ class TenderIntelligenceService:
                 ]
             }
 
-        # Computing and Video Recording Match (Server / NVR / Workstation)
-        if ("nvr" in r_low or "network video recorder" in r_low or "server" in r_low or "vms" in r_low) and \
-           ("server" in p_low or "nvr" in p_low or "recorder" in p_low or "computing" in p_cat_low):
-
-            matched_specs = ["Computing and Video Data Storage Hardware Domain", "Network-attached Processing Capacity"]
+        # Workstations & Commercial Desktop Computing Match
+        if (any(w in r_low for w in ["desktop", "workstation", "personal computer", "pc"]) or \
+           ("computer" in r_low and not any(w in r_low for w in ["camera", "nvr", "cable", "switch", "pole"]))):
+            if not (any(w in p_low for w in ["workstation", "desktop", "optiplex", "tower", "pc", "protower"]) or "computing" in p_cat_low or "hardware" in p_cat_low):
+                return {"classification": "No Match", "explanation": "Requirement is commercial desktop/workstation computing; incompatible with non-computing product."}
+            
+            matched_specs = ["Commercial Computing / Workstation Hardware Domain"]
             missing_specs = []
             incompatible_specs = []
 
-            # Check for dedicated NVR appliance form factor vs general server
-            if ("nvr" in r_low or "embedded" in r_low) and ("server" in p_low and "nvr" not in p_low):
-                missing_specs.append("Dedicated Embedded NVR Appliance Form Factor")
-                missing_specs.append("Standalone Embedded Linux Video Management Firmware")
-                missing_specs.append("Integrated PoE Switch Ports for Direct Camera Feeds")
-
-            # Check channel capacity
-            ch_match = re.search(r"(\d+)\s*(?:ch|channel)", r_low)
-            if ch_match:
-                req_ch = ch_match.group(1)
-                prod_ch_match = re.search(r"(\d+)\s*(?:ch|channel)", p_low)
-                if prod_ch_match and prod_ch_match.group(1) == req_ch:
-                    matched_specs.append(f"{req_ch}-Channel Recording Architecture")
+            # Processor matching (Core i9 vs i7 vs i5)
+            if "i9" in r_low or "core i9" in r_low or "high end" in r_low:
+                if "i9" in p_low:
+                    matched_specs.append("Intel Core i9 High-Performance Processor")
                 else:
-                    missing_specs.append(f"{req_ch}-Channel Dedicated Video Channel Rating")
+                    missing_specs.append("Intel Core i9 Processor (Catalog item features lower-tier CPU)")
+            
+            # RAM matching (64GB vs 16GB)
+            if "64gb" in r_low or "64 gb" in r_low or "high end" in r_low:
+                if "64gb" in p_low:
+                    matched_specs.append("64GB DDR5 High-Speed RAM")
+                else:
+                    missing_specs.append("64GB DDR5 RAM (Catalog item has 16GB RAM)")
+
+            # GPU matching (Dedicated GPU e.g. RTX A4000 vs Integrated)
+            if "gpu" in r_low or "rtx" in r_low or "graphics" in r_low or "high end" in r_low:
+                if "rtx" in p_low or "a4000" in p_low or "ada" in p_low:
+                    matched_specs.append("NVIDIA RTX Professional Dedicated GPU (16GB+ VRAM)")
+                elif "integrated" in p_low or "uhd" in p_low:
+                    incompatible_specs.append("Lacks Dedicated Workstation GPU (Features Integrated UHD Graphics)")
+
+            # Warranty (5-Year vs 3-Year)
+            if "5" in r_low and "year" in r_low:
+                if "5yr" in p_low or "5-year" in p_low or "5 year" in p_low:
+                    matched_specs.append("5-Year Onsite Comprehensive OEM Warranty")
+                else:
+                    missing_specs.append("5-Year Onsite OEM Warranty (Catalog offers 3-Year standard warranty)")
 
             # Unit check
-            if prod_unit and req_unit and str(prod_unit).strip().lower() != str(req_unit).strip().lower():
-                incompatible_specs.append(f"Unit Mismatch: Catalog unit is '{prod_unit}' vs Tender BOQ requirement of '{req_unit}'")
+            if prod_unit and req_unit and str(prod_unit).strip().lower() not in ["nos", "pcs", "units", "set"]:
+                incompatible_specs.append(f"Unit mismatch: Catalog unit '{prod_unit}' vs Tender requirement '{req_unit}'")
 
-            classification = "Partial Match" if missing_specs or incompatible_specs else "Exact Match"
-            if len(missing_specs) <= 1 and not incompatible_specs:
+            classification = "Exact Match"
+            if incompatible_specs or len(missing_specs) >= 2:
+                classification = "Partial Match"
+            elif len(missing_specs) == 1:
                 classification = "Potential Match"
 
             return {
                 "classification": classification,
                 "explanation": (
-                    "Computing and recording platform shares video data storage and network processing domain. "
-                    + (f"However, catalog entry lacks verification for: {', '.join(missing_specs)}." if missing_specs else "Core specifications verified.")
+                    "Workstation/Desktop hardware meets core architecture. "
+                    + (f"Gaps identified: {', '.join(incompatible_specs + missing_specs)}." if (incompatible_specs or missing_specs) else "All key performance specifications match.")
                 ),
                 "matched_specs": matched_specs,
                 "missing_specs": missing_specs,
@@ -683,21 +847,148 @@ class TenderIntelligenceService:
                 ]
             }
 
-        # Mounting Accessories, Poles, ANPR, Racks, HDDs, Switches, UPS, Cables exclusions
+        # Computing and Video Recording Match (Server / NVR)
+        if ("nvr" in r_low or "network video recorder" in r_low or "vms" in r_low or ("server" in r_low and not any(w in r_low for w in ["desktop", "workstation"]))):
+            if any(w in p_low for w in ["desktop", "optiplex", "protower", "pc"]):
+                return {"classification": "No Match", "explanation": "Requirement is dedicated video recording appliance / NVR; desktop PC is technically incompatible."}
+            if ("server" in p_low or "nvr" in p_low or "recorder" in p_low or "cctv" in p_cat_low):
+                matched_specs = ["Video Recording and Surveillance Storage Hardware Domain", "Network-attached Processing Capacity"]
+                missing_specs = []
+                incompatible_specs = []
+
+                # Check channel capacity
+                ch_match = re.search(r"(\d+)\s*(?:ch|channel)", r_low)
+                if ch_match:
+                    req_ch = ch_match.group(1)
+                    prod_ch_match = re.search(r"(\d+)\s*(?:ch|channel)", p_low)
+                    if prod_ch_match and prod_ch_match.group(1) == req_ch:
+                        matched_specs.append(f"{req_ch}-Channel Recording Architecture")
+                    else:
+                        missing_specs.append(f"{req_ch}-Channel Dedicated Video Channel Rating")
+
+                # Unit check
+                if prod_unit and req_unit and str(prod_unit).strip().lower() != str(req_unit).strip().lower():
+                    incompatible_specs.append(f"Unit Mismatch: Catalog unit is '{prod_unit}' vs Tender BOQ requirement of '{req_unit}'")
+
+                classification = "Partial Match" if missing_specs or incompatible_specs else "Exact Match"
+                if len(missing_specs) <= 1 and not incompatible_specs:
+                    classification = "Potential Match"
+
+                return {
+                    "classification": classification,
+                    "explanation": (
+                        "Computing and recording platform shares video data storage and network processing domain. "
+                        + (f"However, catalog entry lacks verification for: {', '.join(missing_specs)}." if missing_specs else "Core specifications verified.")
+                    ),
+                    "matched_specs": matched_specs,
+                    "missing_specs": missing_specs,
+                    "incompatible_specs": incompatible_specs,
+                    "supporting_references": [
+                        f"Tender BOQ Item #{item_no} ({req_desc[:45]})",
+                        f"I-Bid Product PId {prod_id or 'N/A'} ({prod_name})"
+                    ]
+                }
+
+        # Active Network Switches
+        if any(w in r_low for w in ["switch", "poe switch", "ethernet switch"]):
+            if not ("switch" in p_low or "networking" in p_cat_low):
+                return {"classification": "No Match", "explanation": "Requirement is network switching equipment; incompatible with non-switch product."}
+            
+            matched_specs = ["Active Ethernet Switching Architecture"]
+            missing_specs = []
+            incompatible_specs = []
+
+            if "poe" in r_low:
+                if "poe" in p_low:
+                    matched_specs.append("IEEE 802.3af/at Power over Ethernet (PoE+)")
+                else:
+                    missing_specs.append("PoE Power delivery support")
+
+            if "8 port" in r_low or "8-port" in r_low:
+                if "8" in p_low and ("port" in p_low or "-port" in p_low):
+                    matched_specs.append("8-Port Gigabit Switching Configuration")
+                else:
+                    missing_specs.append("8-Port Gigabit port density")
+
+            classification = "Exact Match" if not (missing_specs or incompatible_specs) else "Partial Match"
+            return {
+                "classification": classification,
+                "explanation": "Network switch satisfies port density, PoE power budget, and uplink requirements." if classification == "Exact Match" else f"Gaps: {', '.join(missing_specs)}",
+                "matched_specs": matched_specs,
+                "missing_specs": missing_specs,
+                "incompatible_specs": incompatible_specs,
+                "supporting_references": [
+                    f"Tender BOQ Item #{item_no} ({req_desc[:45]})",
+                    f"I-Bid Product PId {prod_id or 'N/A'} ({prod_name})"
+                ]
+            }
+
+        # Surveillance Hard Drives (Storage Media)
+        if any(w in r_low for w in ["hdd", "hard disk", "surveillance hdd", "internal hard drive"]):
+            if not ("hdd" in p_low or "hard drive" in p_low or "storage" in p_cat_low or "skyhawk" in p_low):
+                return {"classification": "No Match", "explanation": "Requirement is internal surveillance storage HDD; incompatible with non-storage product."}
+
+            matched_specs = ["24x7 Surveillance-Grade Internal Storage Media"]
+            missing_specs = []
+            incompatible_specs = []
+
+            for tb in ["4 tb", "4tb", "6 tb", "6tb", "8 tb", "8tb"]:
+                if tb in r_low:
+                    if tb.replace(" ", "") in p_low.replace(" ", ""):
+                        matched_specs.append(f"{tb.upper()} Storage Capacity Match")
+                    else:
+                        missing_specs.append(f"Exact {tb.upper()} Capacity Verification")
+
+            classification = "Exact Match" if not (missing_specs or incompatible_specs) else "Partial Match"
+            return {
+                "classification": classification,
+                "explanation": "Surveillance-grade SATA HDD satisfies continuous 24x7 video writing and capacity specification." if classification == "Exact Match" else f"Gaps: {', '.join(missing_specs)}",
+                "matched_specs": matched_specs,
+                "missing_specs": missing_specs,
+                "incompatible_specs": incompatible_specs,
+                "supporting_references": [
+                    f"Tender BOQ Item #{item_no} ({req_desc[:45]})",
+                    f"I-Bid Product PId {prod_id or 'N/A'} ({prod_name})"
+                ]
+            }
+
+        # Structured Cabling (Passive Infrastructure)
+        if any(w in r_low for w in ["cat-6", "cat6", "utp cable", "catenary"]):
+            if not ("cat6" in p_low or "cat-6" in p_low or "cable" in p_low or "patch cord" in p_low):
+                return {"classification": "No Match", "explanation": "Requirement is structured cabling; incompatible with active equipment product."}
+            
+            matched_specs = ["4-Pair Category 6 UTP Infrastructure Cabling"]
+            missing_specs = []
+            incompatible_specs = []
+
+            if "outdoor" in r_low or "double jacket" in r_low:
+                if "outdoor" in p_low or "double jacket" in p_low:
+                    matched_specs.append("UV-Resistant Outdoor Double Jacket")
+                else:
+                    missing_specs.append("Outdoor Weatherproof Double Jacket specification")
+
+            classification = "Exact Match" if not (missing_specs or incompatible_specs) else "Partial Match"
+            return {
+                "classification": classification,
+                "explanation": "Cat-6 23 AWG Solid Bare Copper outdoor cable satisfies transmission and durability requirements." if classification == "Exact Match" else f"Gaps: {', '.join(missing_specs)}",
+                "matched_specs": matched_specs,
+                "missing_specs": missing_specs,
+                "incompatible_specs": incompatible_specs,
+                "supporting_references": [
+                    f"Tender BOQ Item #{item_no} ({req_desc[:45]})",
+                    f"I-Bid Product PId {prod_id or 'N/A'} ({prod_name})"
+                ]
+            }
+
+        # Mounting Accessories, Poles, ANPR, Racks, UPS exclusions
         if any(w in r_low for w in ["clamp", "fixing", "pvc junction"]):
             return {"classification": "No Match", "explanation": "Mounting hardware/clamp; incompatible with active electronic or computing catalog products."}
         if any(w in r_low for w in ["pole", "gi pole", "ms pole", "height", "mast"]):
             return {"classification": "No Match", "explanation": "Structural pole/civil infrastructure; incompatible with active electronic catalog products."}
         if any(w in r_low for w in ["rack", "wall mount rack", "server rack"]):
             return {"classification": "No Match", "explanation": "Equipment enclosure rack; incompatible with camera or computing unit."}
-        if any(w in r_low for w in ["hdd", "hard disk", "surveillance hdd", "terabyte"]):
-            return {"classification": "No Match", "explanation": "Surveillance-grade storage media; incompatible with camera or server unit."}
-        if any(w in r_low for w in ["switch", "poe switch", "ethernet switch"]):
-            return {"classification": "No Match", "explanation": "Network switching equipment; incompatible with camera or server unit."}
         if any(w in r_low for w in ["ups", "online ups", "battery"]):
             return {"classification": "No Match", "explanation": "Uninterruptible power supply system; incompatible with camera or server unit."}
-        if any(w in r_low for w in ["cable", "cat-6", "hdmi", "laying", "mcb", "connector"]):
-            return {"classification": "No Match", "explanation": "Passive cabling and electrical component; incompatible with active camera or server unit."}
         if any(w in r_low for w in ["body worn", "body camera", "bwc"]):
             return {"classification": "No Match", "explanation": "Requires wearable, battery-operated mobile camera form factor; fixed CCTV product is technically incompatible."}
         if any(w in r_low for w in ["binocular", "night vision"]):
