@@ -7,7 +7,7 @@ import time
 import json
 from typing import Dict, Any, List, Optional
 from pydantic import BaseModel
-from fastapi import APIRouter, HTTPException, status, UploadFile, File, Form, Query, Request
+from fastapi import APIRouter, Body, HTTPException, status, UploadFile, File, Form, Query, Request
 from fastapi.responses import StreamingResponse
 from loguru import logger
 
@@ -252,12 +252,94 @@ def _process_single_upload(
     parse_ms = round((time.perf_counter() - t_parse0) * 1000, 2)
 
     # 3. Classify document type and extract structured fields purely from authentic text
+    from backend.app.core.config import settings
     text_lower = extracted_text.lower()
     file_lower = filename.lower()
     doc_type = "GENERAL_DOCUMENT"
     structured_data: Dict[str, Any] = {}
+    classification_payload: Optional[Dict[str, Any]] = None
+    routing_payload: Optional[Dict[str, Any]] = None
 
-    if _is_tender_document(text_lower, file_lower, file_type):
+    if settings.ENABLE_GENERAL_DOC_CLASSIFICATION:
+        from backend.app.services.document_classifier import (
+            DocumentType,
+            general_document_classifier,
+            general_document_router,
+        )
+
+        cls_res = general_document_classifier.classify(
+            extracted_text=extracted_text,
+            pages=parsed.get("pages"),
+            sheets=parsed.get("sheets"),
+            filename=filename,
+            file_type=file_type,
+            use_gemma=False,
+        )
+        route_res = general_document_router.route(cls_res)
+        classification_payload = cls_res.model_dump()
+        routing_payload = route_res.model_dump()
+
+        _dt_map = {
+            DocumentType.TENDER: "TENDER",
+            DocumentType.RESUME: "RESUME",
+            DocumentType.INVOICE: "INVOICE",
+            DocumentType.PURCHASE_ORDER: "PURCHASE_ORDER",
+            DocumentType.BOQ: "BOQ",
+            DocumentType.TECHNICAL_DATASHEET: "TECHNICAL_DATASHEET",
+            DocumentType.AGREEMENT: "AGREEMENT",
+            DocumentType.SPREADSHEET: "EXCEL",
+            DocumentType.MIXED: "MIXED",
+            DocumentType.UNKNOWN: "UNKNOWN",
+            DocumentType.GENERAL_DOCUMENT: "GENERAL_DOCUMENT",
+        }
+        doc_type = _dt_map.get(cls_res.document_type, "GENERAL_DOCUMENT")
+        is_excel_ext = file_type in [".xlsx", ".xls", ".csv"] or filename.lower().endswith((".xlsx", ".xls", ".csv"))
+        if doc_type == "GENERAL_DOCUMENT" and is_excel_ext:
+            doc_type = "EXCEL"
+        structured_data = {
+            "document_name": filename,
+            "document_type": doc_type,
+            "total_pages": parsed.get("total_pages", len(parsed.get("pages", [])) or 1),
+            "sheets": parsed.get("sheets", []),
+            "ocr_pages": parsed.get("ocr_pages", []),
+            "unreadable_pages": parsed.get("unreadable_pages", []),
+            "supporting_evidence": cls_res.supporting_evidence,
+            "requires_confirmation": cls_res.requires_confirmation,
+        }
+        if is_excel_ext:
+            try:
+                from backend.app.services.excel.data_profiler import dynamic_excel_profiler
+                schema_profile = dynamic_excel_profiler.profile_workbook(filepath, filename=filename)
+                structured_data["schema_profile"] = schema_profile
+                structured_data["worksheet_names"] = schema_profile.get("worksheet_names", [])
+                first_sheet_prof = next(iter((schema_profile.get("sheets") or {}).values()), {})
+                structured_data["headers"] = first_sheet_prof.get("columns", [])
+                structured_data["total_rows"] = sum(s.get("total_rows", 0) for s in (schema_profile.get("sheets") or {}).values())
+            except Exception as prof_err:
+                logger.warning(f"dynamic_excel_profiler failed for {filename}: {prof_err}")
+            try:
+                inspection = excel_aggregator.inspect_workbook(filepath)
+                wb_type = inspection.get("workbook_type", "GENERIC")
+                structured_data.update({
+                    "workbook_type": wb_type,
+                    "worksheet_names": structured_data.get("worksheet_names") or inspection.get("worksheet_names", []),
+                    "headers": structured_data.get("headers") or inspection.get("headers", []),
+                    "owners": inspection.get("owners", []),
+                    "total_rows": structured_data.get("total_rows") or inspection.get("total_rows", 0),
+                    "total_valid_rows": inspection.get("total_valid_rows", 0),
+                    "summary": inspection.get("text_summary", ""),
+                })
+                if inspection.get("text_summary"):
+                    extracted_text = (
+                        f"Excel Workbook ({wb_type}): {filename}\n"
+                        f"Worksheets: {', '.join(structured_data.get('worksheet_names', []))}\n"
+                        f"Columns: {', '.join(structured_data.get('headers', []))[:200]}\n"
+                        f"Total Records: {structured_data.get('total_rows', 0)}\n\n"
+                        f"{inspection.get('text_summary', '')}"
+                    )
+            except Exception as excel_err:
+                logger.warning(f"excel_aggregator inspection failed for {filename}: {excel_err}")
+    elif _is_tender_document(text_lower, file_lower, file_type):
         doc_type = "TENDER"
         structured_data = {
             "document_name": filename,
@@ -441,6 +523,10 @@ def _process_single_upload(
     if nas_path:
         doc_meta["nas_path"] = nas_path
     doc_meta["structured_data"] = structured_data
+    if classification_payload is not None:
+        doc_meta["classification"] = classification_payload
+    if routing_payload is not None:
+        doc_meta["routing"] = routing_payload
     doc_meta["conversation_id"] = session_id
     doc_meta["filename"] = filename
     doc_meta["extension"] = file_type
@@ -482,6 +568,8 @@ def _process_single_upload(
         "ocr_pages": doc_meta["ocr_pages"],
         "unreadable_pages": doc_meta["unreadable_pages"],
         "structured_data": structured_data,
+        "classification": classification_payload,
+        "routing": routing_payload,
         "stage_timings": stage_timings,
         "extracted_text_preview": extracted_text[:300] if extracted_text else "",
         "message": f"Document '{filename}' uploaded and indexed successfully."
@@ -511,15 +599,30 @@ async def upload_multiple_company_documents(
                 initial_message=f"Receiving {len(files)} document(s)...",
             )
         results = []
+        failed_count = 0
         for file in files:
-            content_bytes = await file.read()
             fname = file.filename or "uploaded_file.bin"
-            res = _process_single_upload(
-                fname, content_bytes, session_id, user_role, user_id, department, nas_path=nas_path, task_id=task_id
-            )
-            results.append(res)
+            try:
+                content_bytes = await file.read()
+                if not content_bytes:
+                    raise ValueError("Uploaded file is empty (0 bytes).")
+                res = _process_single_upload(
+                    fname, content_bytes, session_id, user_role, user_id, department, nas_path=nas_path, task_id=task_id
+                )
+                res["success"] = True
+                res["status"] = "processed"
+                results.append(res)
+            except Exception as file_err:
+                failed_count += 1
+                logger.warning(f"upload-multiple failed for '{fname}': {file_err}")
+                results.append({
+                    "success": False,
+                    "status": "failed",
+                    "filename": fname,
+                    "error": str(file_err),
+                })
 
-        batch_ids = [r["doc_id"] for r in results if r.get("doc_id")]
+        batch_ids = [r["doc_id"] for r in results if r.get("success") and r.get("doc_id")]
         db = document_manager._read_metadata()
         batch_metas = [db[did] for did in batch_ids if did in db]
 
@@ -530,25 +633,36 @@ async def upload_multiple_company_documents(
                     session_id, batch_metas, package_name=package_name
                 )
             else:
-                # Unrelated uploads: do not combine; isolate each document independently
-                last_doc = batch_metas[-1] if batch_metas else results[-1]
-                conversation_context_manager.set_active_document(
-                    session_id, last_doc, is_explicit_package=False
-                )
+                # Register EVERY succeeded document independently in the session's document stack
+                for meta_item in batch_metas:
+                    conversation_context_manager.set_active_document(
+                        session_id, meta_item, is_explicit_package=False
+                    )
 
         if task_id:
-            processing_progress_tracker.complete_task(
-                task_id, message=f"Successfully uploaded and indexed {len(results)} document(s)."
-            )
+            if batch_ids:
+                processing_progress_tracker.complete_task(
+                    task_id,
+                    message=f"Uploaded {len(batch_ids)} document(s)" + (f" ({failed_count} failed)." if failed_count else " successfully.")
+                )
+            else:
+                processing_progress_tracker.fail_task(
+                    task_id, "upload_completed", "All uploaded files failed to process."
+                )
 
         return {
-            "success": True,
-            "count": len(results),
+            "success": len(batch_ids) > 0,
+            "count": len(batch_ids),
+            "failed_count": failed_count,
             "documents": results,
             "batch_document_ids": batch_ids,
             "session_id": session_id,
             "task_id": task_id,
-            "message": f"Successfully uploaded and indexed {len(results)} documents for session '{session_id}'."
+            "message": (
+                f"Successfully uploaded and indexed {len(batch_ids)} document(s) for session '{session_id}'."
+                if not failed_count
+                else f"Uploaded {len(batch_ids)} document(s); {failed_count} file(s) failed."
+            ),
         }
     except Exception as e:
         logger.error(f"Failed in upload-multiple: {e}")
@@ -801,6 +915,54 @@ async def evaluate_tender_consultant_endpoint(
     except Exception as e:
         logger.error(f"Tender consultant endpoint error: {e}")
         raise HTTPException(status_code=500, detail=f"Tender consultant evaluation failed: {str(e)}")
+
+
+@router.post("/documents/{doc_id}/confirm-type")
+async def confirm_document_type(doc_id: str, document_type: str = Body(..., embed=True)) -> Dict[str, Any]:
+    """Allows user confirmation of an uncertain/mixed document type before routing."""
+    from backend.app.services.document_classifier import (
+        DocumentClassificationResult,
+        DocumentType,
+        general_document_router,
+    )
+
+    db = document_manager._read_metadata()
+    if doc_id not in db:
+        raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found.")
+
+    try:
+        confirmed = DocumentType(document_type.strip().lower())
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Unsupported document_type '{document_type}'.")
+
+    meta = db[doc_id]
+    prev_cls = meta.get("classification") or {}
+    cls_obj = DocumentClassificationResult(
+        document_type=confirmed,
+        supporting_evidence=list(prev_cls.get("supporting_evidence") or []) + [f"User confirmed type: {confirmed.value}"],
+        alternative_types=[],
+        requires_confirmation=False,
+        page_breakdown=prev_cls.get("page_breakdown") or [],
+        used_gemma=bool(prev_cls.get("used_gemma")),
+        classification_time_ms=float(prev_cls.get("classification_time_ms") or 0.0),
+        validation_notes=["Confirmed manually by user."],
+    )
+    route_obj = general_document_router.route(cls_obj)
+    meta["document_type"] = confirmed.value.upper()
+    meta["classification"] = cls_obj.model_dump()
+    meta["routing"] = route_obj.model_dump()
+    if isinstance(meta.get("structured_data"), dict):
+        meta["structured_data"]["document_type"] = meta["document_type"]
+        meta["structured_data"]["requires_confirmation"] = False
+    db[doc_id] = meta
+    document_manager._write_metadata(db)
+    return {
+        "success": True,
+        "doc_id": doc_id,
+        "document_type": meta["document_type"],
+        "classification": meta["classification"],
+        "routing": meta["routing"],
+    }
 
 
 @router.get("/files/{file_id}/download")

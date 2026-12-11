@@ -1,4 +1,4 @@
-# MYGPT Standalone Tender Document Extraction Engine — Cleaned Dependencies
+# MYGPT Standalone Tender Document Extraction Engine -- Cleaned Dependencies
 # Verified against D:\MYGPT\venv (Python 3.14.0)
 
 # Web API & Validation
@@ -12,6 +12,7 @@ llama_cpp_python==0.3.35
 
 # Document Parsing & OCR
 pymupdf==1.28.0
+pymupdf4llm>=0.0.17
 pypdf==6.14.2
 python-docx==1.2.0
 openpyxl==3.1.5
@@ -20,10 +21,12 @@ beautifulsoup4==4.15.0
 pillow==12.3.0
 pytesseract==0.3.13
 
-# Logging, System Metrics & Numerical Utilities
+# Logging, System Metrics, Timezones, Templates & Numerical Utilities
 loguru==0.7.3
 psutil==7.2.2
 numpy==2.5.1
+pytz>=2024.1
+jinja2>=3.1.0
 
 # Hybrid RAG & Vector Indexing
 fastembed>=0.4.0

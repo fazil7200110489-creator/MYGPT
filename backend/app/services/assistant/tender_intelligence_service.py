@@ -106,35 +106,68 @@ class TenderIntelligenceService:
         "lot", "ls", "lumpsum", "trip", "man-day"
     ]
 
-    def get_tender_consultant_report(self, tender_id: str, doc_path_override: Optional[str] = None) -> Dict[str, Any]:
+    def get_tender_consultant_report(
+        self,
+        tender_id: str,
+        doc_path_override: Optional[str] = None,
+        document_ref: Optional[str] = None,
+        bcid: Optional[int] = None,
+        owner_hash: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Exclusively evaluates or retrieves the 11-dimension consultant report for a tender without running OEM matching."""
-        tender = ibid_api_client.get_tender_by_id(tender_id)
-        if not tender and not doc_path_override:
-            return {
-                "success": False,
-                "status": "FAILED",
-                "error": f"Tender '{tender_id}' not found in authorized I-Bid records."
-            }
+        doc_path: Optional[str] = None
+        resolved_filename: Optional[str] = None
 
-        doc_path = doc_path_override
-        if doc_path and not os.path.isabs(doc_path):
-            candidate = os.path.join("C:/xampp/htdocs/ibid", doc_path.replace("\\", "/").lstrip("/"))
-            if os.path.exists(candidate):
-                doc_path = os.path.abspath(candidate)
-        if (not doc_path or not os.path.exists(doc_path)) and tender:
-            doc_path = self._resolve_tender_pdf(tender)
-        if not doc_path or not os.path.exists(doc_path):
-            return {
-                "success": False,
-                "status": "FAILED",
-                "error": f"Tender document not found on disk for tender '{tender_id}'."
-            }
+        # Priority 1: Resolve persistent MYGPT document reference (zero duplicate upload, zero I-Bid DB/FS dependency)
+        if document_ref:
+            from backend.app.services.tender.tender_job_store import tender_job_store
+
+            eff_bcid = bcid
+            if eff_bcid is None and tender_id and str(tender_id).isdigit():
+                eff_bcid = int(tender_id)
+            res = tender_job_store.resolve_persistent_document(
+                document_ref,
+                bcid=eff_bcid,
+                owner_hash=owner_hash,
+            )
+            if not res.get("ok"):
+                return {
+                    "success": False,
+                    "status": "FAILED",
+                    "status_code": res.get("status_code", 404),
+                    "error": res.get("error") or "Original tender document is unavailable.",
+                }
+            doc_path = res["file_path"]
+            resolved_filename = res.get("filename")
+        else:
+            # Legacy fallback: only allow safe internal MYGPT/local paths if explicitly present on disk
+            if doc_path_override:
+                from backend.app.core.config import settings
+                cand = os.path.abspath(doc_path_override)
+                allowed_roots = [
+                    os.path.abspath(settings.DATA_DIR),
+                    os.path.abspath("C:/xampp/htdocs/ibid/uploads"),
+                ]
+                if os.path.exists(cand) and any(cand.startswith(r + os.sep) or cand == r for r in allowed_roots):
+                    doc_path = cand
+            if not doc_path:
+                tender = ibid_api_client.get_tender_by_id(tender_id) if tender_id else None
+                if tender:
+                    doc_path = self._resolve_tender_pdf(tender)
+            if not doc_path or not os.path.exists(doc_path):
+                return {
+                    "success": False,
+                    "status": "FAILED",
+                    "status_code": 404,
+                    "error": f"No persistent MYGPT document reference found for tender '{tender_id}'. Please upload the tender PDF via Create Bid first.",
+                }
 
         try:
             from backend.app.services.tender_intelligence import tender_intelligence_engine
             from backend.app.services.tender_intelligence.create_bid_mapper import create_bid_field_mapper
 
-            docs = [{"file_path": doc_path, "filename": os.path.basename(doc_path)}]
+            fname = resolved_filename or os.path.basename(doc_path)
+            docs = [{"file_path": doc_path, "filename": fname}]
             consultant_report = tender_intelligence_engine.evaluate_tender(docs, force_refresh=False)
             ti_dict = consultant_report.model_dump()
             create_bid_fields = create_bid_field_mapper.map_report_to_create_bid_fields(ti_dict)
@@ -143,8 +176,8 @@ class TenderIntelligenceService:
                 "success": True,
                 "status": "COMPLETED",
                 "tender_id": tender_id,
-                "document_path": doc_path,
-                "document_name": os.path.basename(doc_path),
+                "document_ref": document_ref,
+                "document_name": fname,
                 "tender_intelligence": ti_dict,
                 "create_bid_fields": create_bid_fields,
                 "executive_summary_markdown": consultant_report.executive_summary_markdown,

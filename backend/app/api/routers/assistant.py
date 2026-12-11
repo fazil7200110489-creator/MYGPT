@@ -10,7 +10,7 @@ Provides REST endpoints for:
 import os
 import re
 from typing import Dict, Any, List, Optional
-from fastapi import APIRouter, HTTPException, Query, Body, status
+from fastapi import APIRouter, HTTPException, Header, Query, Body, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -37,6 +37,8 @@ class AnalyzeTenderRequest(BaseModel):
 
 class TenderConsultantRequest(BaseModel):
     tender_id: Optional[str] = Field(None, description="Tender Reference ID or Bcid")
+    bcid: Optional[int] = Field(None, description="Canonical I-Bid Bid Creation ID")
+    document_ref: Optional[str] = Field(None, description="Persistent MYGPT document reference from original upload")
     document_path: Optional[str] = Field(None, description="Direct document path if tender is newly uploaded")
     doc_path: Optional[str] = Field(None, description="Alias for document_path")
 
@@ -110,20 +112,32 @@ async def analyze_tender(req: AnalyzeTenderRequest):
 
 
 @router.post("/tender-consultant-report")
-async def get_tender_consultant_report(req: TenderConsultantRequest):
+async def get_tender_consultant_report(
+    req: TenderConsultantRequest,
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    x_client_id: Optional[str] = Header(default=None, alias="X-Client-Id"),
+):
     """Dedicated Endpoint: Generates or retrieves the 11-dimension consultant report without OEM matching."""
-    tid = req.tender_id or ""
-    doc_path = req.document_path or req.doc_path or None
-    if not tid and not doc_path:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Tender ID or document_path is required.")
+    from backend.app.services.tender.tender_job_store import TenderJobStore
 
+    tid = req.tender_id or (str(req.bcid) if req.bcid is not None else "")
+    doc_ref = (req.document_ref or "").strip() or None
+    doc_path = req.document_path or req.doc_path or None
+    if not tid and not doc_ref and not doc_path:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Tender ID, document_ref, or document_path is required.")
+
+    owner_hash = TenderJobStore.hash_owner(x_api_key, x_client_id) if x_api_key else None
     report = await run_in_threadpool(
         tender_intelligence_service.get_tender_consultant_report,
         tender_id=tid,
-        doc_path_override=doc_path
+        doc_path_override=doc_path,
+        document_ref=doc_ref,
+        bcid=req.bcid,
+        owner_hash=owner_hash,
     )
     if not report.get("success"):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=report.get("error"))
+        err_code = int(report.get("status_code") or status.HTTP_404_NOT_FOUND)
+        raise HTTPException(status_code=err_code, detail=report.get("error"))
     return report
 
 

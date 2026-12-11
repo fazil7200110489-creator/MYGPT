@@ -12,15 +12,23 @@ export interface FilePillProps {
 
 export const FilePill: React.FC<FilePillProps> = ({
   filename,
-  fileType = '.xlsx',
-  documentType = 'EXCEL',
+  fileType = '',
+  documentType = 'DOCUMENT',
   sizeKb,
   onClear,
   onInspect
 }) => {
-  const isExcel = fileType.toLowerCase().includes('xls') || documentType.toUpperCase() === 'EXCEL'
-  const isCode = documentType.toUpperCase() === 'CODE' || ['.py', '.js', '.ts', '.html', '.css'].some(ext => filename.endsWith(ext))
-  const isDoc = fileType.toLowerCase().includes('doc') || fileType.toLowerCase().includes('pdf') || documentType.toUpperCase() === 'DOCUMENT'
+  const lowerName = filename.toLowerCase()
+  const isExcel = fileType.toLowerCase().includes('xls') || fileType.toLowerCase().includes('csv') || documentType.toUpperCase() === 'EXCEL' || ['.xlsx', '.xls', '.csv'].some(ext => lowerName.endsWith(ext))
+  const isCode = documentType.toUpperCase() === 'CODE' || ['.py', '.js', '.ts', '.html', '.css'].some(ext => lowerName.endsWith(ext))
+  const isDoc = !isExcel && !isCode && (fileType.toLowerCase().includes('doc') || fileType.toLowerCase().includes('pdf') || ['.pdf', '.docx', '.doc', '.txt'].some(ext => lowerName.endsWith(ext)) || documentType.toUpperCase() !== 'EXCEL')
+  const docLabel = isExcel
+    ? 'Excel Spreadsheet'
+    : isCode
+      ? 'Source Code'
+      : (documentType && !['DOCUMENT', 'GENERAL_DOCUMENT'].includes(documentType.toUpperCase())
+          ? documentType.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())
+          : 'Document')
 
   return (
     <div className="inline-flex items-center gap-2 rounded-xl border border-slate-200/90 bg-white/90 backdrop-blur-md px-3 py-1.5 shadow-2xs text-xs text-slate-700 transition-all hover:border-slate-300">
@@ -39,7 +47,7 @@ export const FilePill: React.FC<FilePillProps> = ({
           {filename}
         </span>
         <span className="text-[10px] text-slate-400">
-          {isExcel ? 'Excel Spreadsheet' : isCode ? 'Source Code' : 'Document'} {sizeKb ? `• ${sizeKb} KB` : ''}
+          {docLabel} {sizeKb ? `• ${sizeKb} KB` : ''}
         </span>
       </div>
 

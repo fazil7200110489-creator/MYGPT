@@ -59,8 +59,45 @@ class ContradictionEngine:
         ld_contradictions = self._check_liquidated_damages_contradictions(commercial, records)
         contradictions.extend(ld_contradictions)
 
+        # 6. Experience / Client History Lookback Period Discrepancies (e.g. "last 3 years" vs "last 2 years")
+        exp_contradictions = self._check_experience_contradictions(records)
+        contradictions.extend(exp_contradictions)
+
+        # 7. Security Deposit / PBG Percentage Discrepancies
+        sd_contradictions = self._check_security_deposit_contradictions(records)
+        contradictions.extend(sd_contradictions)
+
         logger.info(f"[CONTRADICTION_ENGINE] Discovered {len(contradictions)} cross-section contradiction(s).")
         return contradictions
+
+    def analyze_contradictions_structured(
+        self,
+        overview: TenderOverview,
+        eligibility: EligibilityAnalysis,
+        specs: TechnicalSpecificationAnalysis,
+        commercial: CommercialFinancialAnalysis,
+        legal: ContractualLegalAnalysis,
+        records: List[PageRecord],
+    ) -> List[Dict[str, Any]]:
+        """Returns structured side-by-side contradiction objects for UI comparison cards."""
+        raw_list = self.analyze_contradictions(overview, eligibility, specs, commercial, legal, records)
+        structured: List[Dict[str, Any]] = []
+        for idx, msg in enumerate(raw_list, 1):
+            m_title = re.match(r"^\[([^\]]+)\]\s*(.*)$", msg)
+            title = m_title.group(1) if m_title else f"Contradiction {idx}"
+            body = m_title.group(2) if m_title else msg
+            pages = [int(p) for p in re.findall(r"\bPage\s+(\d+)\b", msg, re.I)]
+            structured.append({
+                "id": f"CONTRA-{idx:02d}",
+                "title": title,
+                "page_a": pages[0] if len(pages) >= 1 else None,
+                "page_b": pages[1] if len(pages) >= 2 else None,
+                "description": body,
+                "business_impact": "May affect bidder eligibility, pricing, or contractual liability if left unclarified.",
+                "prebid_clarification": f"Please clarify {title.lower()} across the referenced tender pages.",
+                "status": "CONFLICTING",
+            })
+        return structured
 
     def _check_warranty_contradictions(
         self,
@@ -230,6 +267,54 @@ class ContradictionEngine:
                     f"[Liquidated Damages Cap Discrepancy] Maximum LD penalty cap is stated as {c1} on Page {p1}, "
                     f"but specifies {c2} on Page {p2}. Confirm the applicable maximum liability ceiling in pre-bid queries."
                 )
+        return findings
+
+    def _check_experience_contradictions(self, records: List[PageRecord]) -> List[str]:
+        """Detects conflicting experience/client lookback periods across eligibility and bidder profile pages."""
+        findings: List[str] = []
+        hits: List[Tuple[int, str, str]] = []
+        pat = re.compile(
+            r"([^\n.]*(?:experience|similar\s+(?:project|work|nature)|implemented|executed|clients?)[^\n.]*?\b(?:last|past|preceding|previous)\s+(\d+)\s+years?[^\n.]*)",
+            re.I,
+        )
+        for rec in records:
+            flat_rec = " ".join((rec.text or "").split())
+            for m in pat.finditer(flat_rec):
+                yr = m.group(2)
+                snip = " ".join(m.group(1).split())[:180]
+                if not any(h[1] == yr and h[0] == rec.page_number for h in hits):
+                    hits.append((rec.page_number, yr, snip))
+        distinct_yrs = list(dict.fromkeys(h[1] for h in hits))
+        if len(distinct_yrs) >= 2:
+            first = next(h for h in hits if h[1] == distinct_yrs[0])
+            second = next(h for h in hits if h[1] == distinct_yrs[1])
+            findings.append(
+                f"[Experience Period Conflict] Experience/client lookback is stated as '{first[1]} years' on Page {first[0]} "
+                f"(\"{first[2]}\") vs '{second[1]} years' on Page {second[0]} (\"{second[2]}\"). "
+                "Pre-bid clarification required on which lookback period governs qualification."
+            )
+        return findings
+
+    def _check_security_deposit_contradictions(self, records: List[PageRecord]) -> List[str]:
+        """Detects conflicting Security Deposit / PBG percentages across tender clauses."""
+        findings: List[str] = []
+        hits: List[Tuple[int, str, str]] = []
+        pat = re.compile(
+            r"([^\n.]*(?:security\s+deposit|performance\s+(?:bank\s+)?guarantee|pbg)[^\n.]*?(\d+(?:\.\d+)?)\s*%[^\n.]*)",
+            re.I,
+        )
+        for rec in records:
+            for m in pat.finditer(rec.text or ""):
+                pct = m.group(2)
+                snip = " ".join(m.group(1).split())[:160]
+                if not any(h[1] == pct for h in hits):
+                    hits.append((rec.page_number, pct, snip))
+        if len(hits) >= 2:
+            findings.append(
+                f"[Security Deposit / PBG Conflict] Security deposit/PBG is stated as {hits[0][1]}% on Page {hits[0][0]} "
+                f"(\"{hits[0][2]}\") vs {hits[1][1]}% on Page {hits[1][0]} (\"{hits[1][2]}\"). "
+                "Clarify the exact applicable security deposit percentage."
+            )
         return findings
 
 

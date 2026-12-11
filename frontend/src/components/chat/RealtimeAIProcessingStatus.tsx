@@ -79,7 +79,7 @@ export const RealtimeAIProcessingStatus: React.FC<RealtimeAIProcessingStatusProp
   const pollingTimerRef = useRef<any>(null)
   const isCompletedRef = useRef<boolean>(false)
 
-  const isCompact = taskType === 'chat_qa'
+  const isCompact = taskType === 'chat_qa' || taskType === 'document_upload'
 
   useEffect(() => {
     if (!taskId) return
@@ -268,7 +268,7 @@ export const RealtimeAIProcessingStatus: React.FC<RealtimeAIProcessingStatusProp
           </div>
           <div>
             <div className="font-bold text-slate-900 flex items-center gap-2">
-              <span>{isFailed ? 'Processing Stopped' : 'Analysing Tender Document'}</span>
+              <span>{isFailed ? 'Processing Stopped' : (taskType === 'tender_consultant' || taskType === 'tender_analysis' ? 'Analysing Tender Document' : 'Processing Document')}</span>
               {documentName && (
                 <span className="text-[11px] font-normal text-slate-500 truncate max-w-xs">
                   ({documentName})

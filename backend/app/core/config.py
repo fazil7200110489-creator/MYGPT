@@ -51,6 +51,9 @@ class Settings:
 
     # Dedicated PHP Integration API (v1) Security & Persistent Job Storage
     MYGPT_API_KEY: str = os.environ.get("MYGPT_API_KEY", "mygpt-dev-tender-key-change-in-prod")
+    ENABLE_GENERAL_DOC_CLASSIFICATION: bool = (
+        os.environ.get("MYGPT_ENABLE_GENERAL_DOC_CLASSIFICATION", "true").strip().lower() in ("1", "true", "yes")
+    )
     TENDER_JOB_DIR: str = os.environ.get("MYGPT_TENDER_JOB_DIR", os.path.join(DATA_DIR, "tender_jobs"))
     TENDER_JOB_TTL_SECONDS: int = int(os.environ.get("MYGPT_TENDER_JOB_TTL_SECONDS", "86400"))
     TENDER_MAX_UPLOAD_MB: int = int(os.environ.get("MYGPT_TENDER_MAX_UPLOAD_MB", "200"))

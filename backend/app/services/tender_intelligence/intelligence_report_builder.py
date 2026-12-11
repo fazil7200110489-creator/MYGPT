@@ -7,6 +7,7 @@ tender dossiers, compliance tables, and risk registers with disk caching.
 import hashlib
 import json
 import os
+import re
 import time
 from typing import Any, Dict, List, Optional
 from loguru import logger
@@ -15,6 +16,13 @@ from .intelligence_schema import (
     BidRecommendation,
     RiskLevel,
     TenderConsultantReport,
+)
+from .report_formatter import (
+    deduplicate_preserve_distinct,
+    format_structured_requirement_md,
+    normalize_extracted_text,
+    sanitize_md_cell,
+    validate_rendered_report,
 )
 
 CACHE_DIR = os.path.normpath(
@@ -25,7 +33,7 @@ CACHE_DIR = os.path.normpath(
 class IntelligenceReportBuilder:
     """Builds presentation-ready Markdown reports and manages persistence with strict provenance validation."""
 
-    CURRENT_CACHE_VERSION = "consultant_v7"
+    CURRENT_CACHE_VERSION = "consultant_v8"
 
     def __init__(self) -> None:
         os.makedirs(CACHE_DIR, exist_ok=True)
@@ -229,13 +237,29 @@ class IntelligenceReportBuilder:
 
     def generate_markdown(self, report: TenderConsultantReport) -> TenderConsultantReport:
         """Generates executive consultant briefing and full dossier Markdown representations."""
-        # Strictly preserve LLM Gemma's generated conversational summary if present
+        # Strictly preserve LLM Gemma's generated conversational summary if present (strip only internal markers)
         if not report.initial_conversational_summary or not report.initial_conversational_summary.strip():
             report.initial_conversational_summary = self._build_initial_conversational_response(report)
+        else:
+            report.initial_conversational_summary = normalize_extracted_text(
+                report.initial_conversational_summary, keep_newlines=True
+            )
         report.suggested_questions = self.generate_suggested_questions(report)
         report.consultant_briefing_markdown = self._build_consultant_briefing(report)
         report.executive_summary_markdown = report.consultant_briefing_markdown
         report.full_report_markdown = self._build_full_dossier(report)
+
+        # Task 5: Validate rendered report before returning
+        fmt_issues = validate_rendered_report(report)
+        if fmt_issues:
+            logger.warning(f"[REPORT_FORMATTER] Validation issues detected ({len(fmt_issues)}): {fmt_issues}")
+            # Safe fallback: strip any leaked internal markers from markdown outputs
+            report.full_report_markdown = re.sub(
+                r"\[(?:STRUCTURED_TABLES|TABLE_DATA|END_TABLE|PAGE_BREAK|OCR_TEXT)\]",
+                "",
+                report.full_report_markdown,
+                flags=re.I,
+            )
         return report
 
     def _build_initial_conversational_response(self, r: TenderConsultantReport) -> str:
@@ -247,8 +271,8 @@ class IntelligenceReportBuilder:
         rk = r.risks_and_contradictions
         bs = r.bid_strategy
 
-        def _clean(val: Optional[str], default: str = "Not specified in tender notice; governed by GCC") -> str:
-            if not val or not str(val).strip() or str(val).strip().upper() in ("[ NOT SPECIFIED IN TENDER ]", "NONE", "N/A", "NOT_FOUND"):
+        def _clean(val: Optional[str], default: str = "NOT FOUND IN THE PROVIDED DOCUMENT") -> str:
+            if not val or not str(val).strip() or str(val).strip().upper() in ("[ NOT SPECIFIED IN TENDER ]", "NONE", "N/A", "NOT_FOUND", "NOT FOUND", "NOT SPECIFIED"):
                 return default
             return str(val).strip()
 
@@ -283,26 +307,26 @@ class IntelligenceReportBuilder:
             f"What this tender is about: {narrative_overview.strip()}",
             "",
             "#### ⚙️ Procurement Opportunity & Scope",
-            f"- **Main Technical Scope**: {_clean(sc.overview, 'Procurement, deployment, testing, and comprehensive maintenance support')}",
-            f"- **Estimated Tender Value**: {_clean(ov.estimated_project_value, 'Not disclosed in NIT; rates to be quoted in BOQ')}",
-            f"- **Implementation Timeline**: {_clean(ov.delivery_implementation_period, 'As per delivery milestone schedule')}",
-            f"- **Submission Deadline**: **{_clean(ov.bid_submission_deadline, 'Refer to Tender Schedule')}**",
-            f"- **Contract Duration & Warranty**: {_clean(ov.contract_duration, '3 Years')} (Warranty Period: {_clean(ov.warranty_maintenance_period, 'Comprehensive on-site OEM warranty')})",
+            f"- **Main Technical Scope**: {_clean(sc.overview)}",
+            f"- **Estimated Tender Value**: {_clean(ov.estimated_project_value)}",
+            f"- **Implementation Timeline**: {_clean(ov.delivery_implementation_period)}",
+            f"- **Submission Deadline**: **{_clean(ov.bid_submission_deadline)}**",
+            f"- **Contract Duration & Warranty**: {_clean(ov.contract_duration)} (Warranty Period: {_clean(ov.warranty_maintenance_period)})",
             "",
             "#### 🎯 Key Eligibility Requirements",
-            f"- **Minimum Turnover**: {_clean(el.annual_turnover_requirement or el.average_turnover_requirement, 'Audited turnover as specified in pre-qualification criteria')}",
-            f"- **Past Similar Experience**: {_clean(el.similar_work_experience, 'Past completed projects of similar scope with government/PSU clients')}",
-            f"- **OEM Authorization (MAF)**: {'Mandatory Manufacturer Authorization Form (MAF) required from OEMs' if el.oem_authorization_mandatory else 'Generic specifications; no explicit single-brand restriction'}",
-            f"- **Consortium / Joint Venture**: {_clean(el.consortium_joint_venture_allowed, 'Single entity bidding only')}",
+            f"- **Minimum Turnover**: {_clean(el.annual_turnover_requirement or el.average_turnover_requirement)}",
+            f"- **Past Similar Experience**: {_clean(el.similar_work_experience)}",
+            f"- **OEM Authorization**: {'Mandatory MAF required from OEMs' if el.oem_authorization_mandatory else (f'Conditional ({el.oem_authorization_details[:120]})' if getattr(el, 'oem_authorization_status', '') == 'conditional' else 'NOT FOUND IN THE PROVIDED DOCUMENT')}",
+            f"- **Consortium / Joint Venture**: {_clean(el.consortium_joint_venture_allowed)}",
             "",
             "> ℹ️ **Bidder eligibility**: Not assessed — company credentials have not been provided. Click any suggested question below or ask me directly to evaluate your profile.",
             "",
             "#### 💳 Key Financial Commitments",
-            f"- **EMD / Bid Security**: {_clean(ov.emd_value or cm.emd_amount, 'As stipulated in Tender Notice')}{f' (Exemption: {cm.emd_exemption_rules})' if cm.emd_exemption_rules and cm.emd_exemption_rules not in ('NOT FOUND', 'None', 'N/A') else ' (Exemption: None specified; online transfer mandatory)'} (Tender Fee: {_clean(ov.tender_fee, 'Nil / As per portal')})",
-            f"- **Performance Security (PBG)**: {_clean(cm.performance_bank_guarantee_pbg or cm.security_deposit, 'Refer to Commercial Terms / As per GCC')}",
-            f"- **Payment Terms**: {_clean(cm.payment_terms, 'Milestone payments linked to delivery, installation, and final acceptance testing')}",
-            f"- **Warranty Period**: {_clean(ov.warranty_maintenance_period, 'Comprehensive on-site OEM warranty')}",
-            f"- **Delay Penalties / Liquidated Damages**: {_clean(cm.penalties_and_liquidated_damages, 'Refer to Penalty Schedule in tender')}",
+            f"- **EMD / Bid Security**: {_clean(ov.emd_value or cm.emd_amount)}{f' (Exemption: {cm.emd_exemption_rules})' if cm.emd_exemption_rules and cm.emd_exemption_rules not in ('NOT FOUND', 'NOT SPECIFIED', 'None', 'N/A') else ' (Exemption: NOT FOUND IN THE PROVIDED DOCUMENT)'} (Tender Fee: {_clean(ov.tender_fee)})",
+            f"- **Performance Security (PBG)**: {_clean(cm.performance_bank_guarantee_pbg or cm.security_deposit)}",
+            f"- **Payment Terms**: {_clean(cm.payment_terms)}",
+            f"- **Warranty Period**: {_clean(ov.warranty_maintenance_period)}",
+            f"- **Delay Penalties / Liquidated Damages**: {_clean(cm.penalties_and_liquidated_damages)}",
             "",
             "#### ⚠️ Critical Risks & Watchouts",
         ]
@@ -656,13 +680,15 @@ class IntelligenceReportBuilder:
         bs = r.bid_strategy
         rd = r.action_roadmap
 
-        def _f(val: Optional[str], default: str = "Not specified in tender notice; governed by GCC") -> str:
-            if not val or not str(val).strip() or str(val).strip().upper() in ("[ NOT SPECIFIED IN TENDER ]", "NONE", "N/A", "NOT_FOUND"):
+        def _f(val: Optional[str], default: str = "NOT FOUND IN THE PROVIDED DOCUMENT") -> str:
+            if not val or not str(val).strip() or str(val).strip().upper() in ("[ NOT SPECIFIED IN TENDER ]", "NONE", "N/A", "NOT_FOUND", "NOT FOUND", "NOT SPECIFIED"):
                 return default
-            return str(val).strip()
+            return sanitize_md_cell(str(val).strip())
 
         authority = _f(ov.department_organization, "Procurement Authority")
         beneficiary = _f(ov.end_user_beneficiary, authority)
+        title_clean = _f(ov.tender_title, "Tender Procurement Evaluation")
+        ref_clean = _f(ov.tender_reference_number, "Not specified")
 
         lines: List[str] = [
             "# 📑 MYGPT AI Tender Consultant — Full Evaluation & Bid Strategy Dossier",
@@ -671,25 +697,27 @@ class IntelligenceReportBuilder:
             "---",
             "## 1. 🏢 Tender Overview & Project Understanding",
             "### 📌 Requirement Summary",
-            f"Procurement Opportunity issued by **{authority}** for **{ov.tender_title}** (Ref: `{ov.tender_reference_number}`).",
+            f"Procurement Opportunity issued by **{authority}** for **{title_clean}** (Ref: `{ref_clean}`).",
             "",
             "### 🔍 Key Findings & Verified Evidence",
-            f"- **Tender Title**: {ov.tender_title}",
-            f"- **Issuing Authority**: {authority}",
-            f"- **Intended Beneficiary / End-User**: {beneficiary}",
-            f"- **Tender Reference Number**: `{ov.tender_reference_number}`",
-            f"- **Project Name**: {_f(ov.project_name, ov.tender_title)}",
-            f"- **Project Location**: {_f(ov.project_location, 'As specified in delivery schedule')}",
-            f"- **Submission Deadline**: **{_f(ov.bid_submission_deadline, 'Refer to Tender Schedule')}**",
-            f"- **Technical Bid Opening**: {_f(ov.bid_opening_date, 'Following bid submission deadline')}",
-            f"- **Estimated Tender Value**: {_f(ov.estimated_project_value, 'Not disclosed in NIT; rates to be quoted in BOQ')}",
-            f"- **Earnest Money Deposit (EMD)**: {_f(ov.emd_value or cm.emd_amount, 'As stipulated in Tender Notice')}{f' (Exemption: {cm.emd_exemption_rules})' if cm.emd_exemption_rules and cm.emd_exemption_rules not in ('NOT FOUND', 'None', 'N/A') else ' (Exemption: None specified; online transfer mandatory)'}",
-            f"- **Tender Document Fee**: {_f(ov.tender_fee, 'Nil / Online portal charge')}",
-            f"- **Implementation & Delivery Period**: {_f(ov.delivery_implementation_period, 'As per delivery milestone schedule')}",
-            f"- **Contract & Warranty Duration**: {_f(ov.contract_duration, '3 Years')} (Warranty: {_f(ov.warranty_maintenance_period, 'Comprehensive on-site OEM warranty')})",
+            "| Tender Parameter | Extracted Value | Source Page |",
+            "| :--- | :--- | :--- |",
+            f"| **Tender Title** | {title_clean} | Page 1 |",
+            f"| **Issuing Authority** | {authority} | Page 1 |",
+            f"| **Intended Beneficiary / End-User** | {beneficiary} | Page 1 |",
+            f"| **Tender Reference Number** | `{ref_clean}` | Page 1 |",
+            f"| **Project Name** | {_f(ov.project_name, title_clean)} | Page 1 |",
+            f"| **Project Location** | {_f(ov.project_location, 'As specified in delivery schedule')} | - |",
+            f"| **Submission Deadline** | **{_f(ov.bid_submission_deadline, 'Refer to Tender Schedule')}** | {f'Page {ov.bid_submission_deadline_page}' if ov.bid_submission_deadline_page else '-'} |",
+            f"| **Technical Bid Opening** | {_f(ov.bid_opening_date, 'Following bid submission deadline')} | {f'Page {ov.bid_opening_date_page}' if ov.bid_opening_date_page else '-'} |",
+            f"| **Estimated Tender Value** | {_f(ov.estimated_project_value, 'Not disclosed in NIT; rates to be quoted in BOQ')} | {f'Page {ov.estimated_project_value_page}' if ov.estimated_project_value_page else '-'} |",
+            f"| **Earnest Money Deposit (EMD)** | {_f(ov.emd_value or cm.emd_amount, 'As stipulated in Tender Notice')}{f' (Exemption: {_f(cm.emd_exemption_rules)})' if cm.emd_exemption_rules and cm.emd_exemption_rules not in ('NOT FOUND', 'None', 'N/A') else ' (Exemption: None specified; online transfer mandatory)'} | {f'Page {ov.emd_page}' if ov.emd_page else '-'} |",
+            f"| **Tender Document Fee** | {_f(ov.tender_fee, 'Nil / Online portal charge')} | {f'Page {ov.tender_fee_page}' if ov.tender_fee_page else '-'} |",
+            f"| **Implementation & Delivery Period** | {_f(ov.delivery_implementation_period, 'As per delivery milestone schedule')} | - |",
+            f"| **Contract & Warranty Duration** | {_f(ov.contract_duration, 'As per tender schedule')} (Warranty: {_f(ov.warranty_maintenance_period, 'Comprehensive on-site OEM warranty')}) | - |",
             "",
             "### 💡 Strategic Bidder Implications",
-            f"> {ov.overall_understanding or ov.scope_of_work_summary}",
+            f"> {normalize_extracted_text(ov.overall_understanding or ov.scope_of_work_summary)}",
             "- **Timeline Feasibility**: Implementation schedules must account for equipment procurement lead times and site readiness.",
             "- **Working Capital**: EMD, portal fees, and initial mobilization require upfront capital allocation before milestone disbursements commence.",
             "",
@@ -720,10 +748,33 @@ class IntelligenceReportBuilder:
             "| :--- | :--- | :--- | :--- | :--- | :--- |",
         ]
 
-        for c in el.conditions:
+        dedup_conds = deduplicate_preserve_distinct(
+            el.conditions, lambda x: f"{x.category}:{x.department_requirement}:{x.source_page}"
+        )
+        long_conds = []
+        for c in dedup_conds:
+            req_cell = sanitize_md_cell(c.department_requirement, max_len=240)
+            doc_cell = sanitize_md_cell(c.supporting_document_required)
+            disq_cell = sanitize_md_cell(c.disqualification_effect)
             lines.append(
-                f"| **{c.category}** | {c.department_requirement} | {'Yes' if c.is_mandatory else 'No'} | {c.supporting_document_required} | {c.disqualification_effect} | Page {c.source_page} |"
+                f"| **{sanitize_md_cell(c.category)}** | {req_cell} | {'Yes' if c.is_mandatory else 'No'} | {doc_cell} | {disq_cell} | Page {c.source_page} |"
             )
+            if len(normalize_extracted_text(c.department_requirement)) > 180 or re.search(r"\(\s*(?:i{1,3}|a|b)\s*\)", c.department_requirement or "", re.I):
+                long_conds.append(c)
+
+        if long_conds:
+            lines.extend(["", "### 📋 Detailed Structured Eligibility Requirements"])
+            for idx_lc, lc in enumerate(long_conds, start=1):
+                lines.extend(
+                    format_structured_requirement_md(
+                        title=f"{idx_lc}. {lc.category}",
+                        raw_requirement=lc.department_requirement,
+                        supporting_doc=lc.supporting_document_required,
+                        source_page=lc.source_page,
+                        disqualification=lc.disqualification_effect,
+                        responsible_party=getattr(lc, "responsible_party", None),
+                    )
+                )
 
         lines.extend([
             "",
@@ -750,9 +801,9 @@ class IntelligenceReportBuilder:
             "| :--- | :--- | :--- | :--- |",
         ])
 
-        for s in sc.scope_items:
+        for s in deduplicate_preserve_distinct(sc.scope_items, lambda x: f"{x.area}:{x.description}:{x.source_page}"):
             lines.append(
-                f"| **{s.area}** | {s.description} | {s.purpose} | Page {s.source_page} |"
+                f"| **{sanitize_md_cell(s.area)}** | {sanitize_md_cell(s.description, max_len=260)} | {sanitize_md_cell(s.purpose, max_len=160)} | Page {s.source_page} |"
             )
 
         lines.extend([
@@ -782,10 +833,10 @@ class IntelligenceReportBuilder:
             "| :--- | :--- | :--- | :--- | :--- | :--- |",
         ])
 
-        for it in sp.items:
-            pkg = it.subsystem_or_category or "Hardware & Equipment"
+        for it in deduplicate_preserve_distinct(sp.items, lambda x: f"{x.item_name}:{x.required_quantity}:{x.source_page}"):
+            pkg = sanitize_md_cell(it.subsystem_or_category or "Hardware & Equipment")
             lines.append(
-                f"| **{pkg}**: {it.item_name} | {it.required_quantity or 'As per BOQ'} | {it.technical_specifications} | {it.mandatory_standards or 'Standard industry'} | {_f(it.oem_brand_model_mentioned, 'Generic / Open specifications')} | Page {it.source_page} |"
+                f"| **{pkg}**: {sanitize_md_cell(it.item_name)} | {sanitize_md_cell(it.required_quantity or 'As per BOQ')} | {sanitize_md_cell(it.technical_specifications, max_len=260)} | {sanitize_md_cell(it.mandatory_standards or 'Standard industry')} | {_f(it.oem_brand_model_mentioned, 'Generic / Open specifications')} | Page {it.source_page} |"
             )
 
         lines.extend([
@@ -815,9 +866,9 @@ class IntelligenceReportBuilder:
             "| :--- | :--- | :--- | :--- | :--- | :--- |",
         ])
 
-        for o in oem.oem_requirements:
+        for o in deduplicate_preserve_distinct(oem.oem_requirements, lambda x: f"{x.requirement_name}:{x.details}:{x.source_page}"):
             lines.append(
-                f"| **{o.requirement_name}** | {o.details} | {'Yes' if o.is_mandatory else 'No'} | {o.specific_brands_mentioned or 'Generic'} | {o.warranty_support_conditions or 'Standard'} | Page {o.source_page} |"
+                f"| **{sanitize_md_cell(o.requirement_name)}** | {sanitize_md_cell(o.details, max_len=240)} | {'Yes' if o.is_mandatory else 'No'} | {sanitize_md_cell(o.specific_brands_mentioned or 'Generic')} | {sanitize_md_cell(o.warranty_support_conditions or 'Standard')} | Page {o.source_page} |"
             )
 
         lines.extend([
@@ -891,7 +942,7 @@ class IntelligenceReportBuilder:
             req_id_str = f"`{m.requirement_id}`" if m.requirement_id else ""
             status_str = f"`{m.compliance_status or m.compliance_assessment}`"
             lines.append(
-                f"| {req_id_str} | **{m.category or 'Technical'}** | {m.item} | {m.mandatory_specification} | {status_str} | {m.tender_reference} | {m.required_document_type or m.remarks} |"
+                f"| {req_id_str} | **{sanitize_md_cell(m.category or 'Technical')}** | {sanitize_md_cell(m.item, max_len=160)} | {sanitize_md_cell(m.mandatory_specification, max_len=200)} | {status_str} | {sanitize_md_cell(m.tender_reference)} | {sanitize_md_cell(m.required_document_type or m.remarks)} |"
             )
 
         lines.extend([
@@ -913,15 +964,15 @@ class IntelligenceReportBuilder:
             "",
             "### 🔍 Key Findings & Verified Evidence",
             f"- **Payment Terms**: {_f(cm.payment_terms)}",
-            f"- **Advance Payment Allowed**: {_f(cm.advance_payment_allowed, 'Nil / Not permitted')}",
-            f"- **Milestone Payments**: {_f(cm.milestone_payments, 'Milestone-based disbursements against delivery, testing, and acceptance')}",
-            f"- **Performance Bank Guarantee (PBG)**: {_f(cm.performance_bank_guarantee_pbg, 'Refer to Commercial Terms / GCC')}",
-            f"- **Security Deposit**: {_f(cm.security_deposit, 'Unified with PBG')}",
-            f"- **Retention Amount**: {_f(cm.retention_amount, 'Nil / None stipulated (governed by 10% PBG)')}",
-            f"- **Price Validity Period**: {_f(cm.price_validity_period, 'Refer to ITB / Tender Schedule')}",
-            f"- **Price Escalation Clause**: {_f(cm.price_escalation_clause, 'Firm fixed price contract; no escalation permitted')}",
-            f"- **Liquidated Damages (LD)**: {_f(cm.penalties_and_liquidated_damages, 'Refer to Penalty Schedule in tender')}",
-            f"- **Taxes & Duties**: {_f(cm.taxes_and_duties_terms, 'Inclusive of all taxes; GST extra as applicable')}",
+            f"- **Advance Payment Allowed**: {_f(cm.advance_payment_allowed)}",
+            f"- **Milestone Payments**: {_f(cm.milestone_payments)}",
+            f"- **Performance Bank Guarantee (PBG)**: {_f(cm.performance_bank_guarantee_pbg)}",
+            f"- **Security Deposit**: {_f(cm.security_deposit)}",
+            f"- **Retention Amount**: {_f(cm.retention_amount)}",
+            f"- **Price Validity Period**: {_f(cm.price_validity_period)}",
+            f"- **Price Escalation Clause**: {_f(cm.price_escalation_clause)}",
+            f"- **Liquidated Damages (LD)**: {_f(cm.penalties_and_liquidated_damages)}",
+            f"- **Taxes & Duties**: {_f(cm.taxes_and_duties_terms)}",
             "",
             "### 💡 Strategic Bidder Implications",
             f"> {cm.bidder_impact_analysis or 'Review cash-flow requirements between milestone delivery and acceptance sign-offs.'}",
@@ -941,13 +992,13 @@ class IntelligenceReportBuilder:
             "Legal commitments, contract agreement timelines, termination rights, indemnity, and dispute resolution framework.",
             "",
             "### 🔍 Key Findings & Verified Evidence",
-            f"- **Agreement Signing Timeline**: {_f(lg.agreement_requirements, 'Within 15 to 30 days of LOA/Work Order')}",
-            f"- **Contract Duration**: {_f(lg.contract_duration, '3 Years')}",
-            f"- **Delivery & Delay Obligations**: {_f(lg.delivery_obligations, 'As per delivery milestone schedule')}",
-            f"- **Indemnity & Limitation of Liability**: {_f(lg.indemnity_and_liability, 'Standard contractor indemnity for IP and site accidents')}",
-            f"- **Termination Clauses**: {_f(lg.termination_conditions, 'Termination for default, insolvency, or departmental convenience')}",
-            f"- **Dispute Resolution & Jurisdiction**: {_f(lg.dispute_resolution_and_jurisdiction, 'High Court / Civil Court jurisdiction applicable as per tender clause')}",
-            f"- **Force Majeure**: {_f(lg.force_majeure, 'Standard force majeure provisions apply')}",
+            f"- **Agreement Signing Timeline**: {_f(lg.agreement_requirements)}",
+            f"- **Contract Duration**: {_f(lg.contract_duration)}",
+            f"- **Delivery & Delay Obligations**: {_f(lg.delivery_obligations)}",
+            f"- **Indemnity & Limitation of Liability**: {_f(lg.indemnity_and_liability)}",
+            f"- **Termination Clauses**: {_f(lg.termination_conditions)}",
+            f"- **Dispute Resolution & Jurisdiction**: {_f(lg.dispute_resolution_and_jurisdiction)}",
+            f"- **Force Majeure**: {_f(lg.force_majeure)}",
             "",
             "### 💡 Strategic Bidder Implications",
             "- **Contractual Balance**: Review indemnity clauses to ensure overall contractor liability is capped at contract value.",
@@ -974,7 +1025,7 @@ class IntelligenceReportBuilder:
         for rk_item in rk.risks:
             lvl_emoji = "🔴" if rk_item.risk_level == RiskLevel.CRITICAL.value else ("🟠" if rk_item.risk_level == RiskLevel.HIGH.value else "🟡")
             lines.append(
-                f"| **{rk_item.risk_title}** | {lvl_emoji} {rk_item.risk_level} | {rk_item.tender_evidence} | Page {rk_item.source_page} | {rk_item.why_it_matters} | {rk_item.potential_impact} | {rk_item.recommended_action} |"
+                f"| **{sanitize_md_cell(rk_item.risk_title)}** | {lvl_emoji} {rk_item.risk_level} | {sanitize_md_cell(rk_item.tender_evidence, max_len=200)} | Page {rk_item.source_page} | {sanitize_md_cell(rk_item.why_it_matters)} | {sanitize_md_cell(rk_item.potential_impact)} | {sanitize_md_cell(rk_item.recommended_action)} |"
             )
 
         if rk.contradictions_found:

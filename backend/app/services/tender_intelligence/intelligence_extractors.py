@@ -16,6 +16,7 @@ STRICT ACCURACY GUARANTEES:
 6. Turnover is classified strictly by entity role (Bidder vs. OEM vs. CSP).
 """
 
+import json
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 from loguru import logger
@@ -88,6 +89,63 @@ def _clean_org_title(name: str) -> str:
     return name
 
 
+from .verification_engine import _split_clauses
+
+
+def _detect_responsible_party(text: str) -> str:
+    """Deterministically identifies the responsible actor at clause/sentence level.
+
+    Supports: SI, Transporter, OEM, Authority, Consortium, Unspecified, or NEEDS_REVIEW
+    (when multiple distinct obligated actors conflict in the same clause).
+    """
+    if not text or not text.strip():
+        return "Unspecified"
+
+    clauses = _split_clauses(text)
+    obligation_re = re.compile(
+        r"\b(?:shall|must|will|responsible\s+for|required\s+to|to\s+be\s+submitted|to\s+be\s+provided|undertake|ensure|liable\s+to|has\s+to|need\s+to)\b",
+        re.I,
+    )
+
+    def _match_actors_in_clause(clause_low: str) -> List[str]:
+        found: List[str] = []
+        if any(k in clause_low for k in ("consortium", "joint venture", "jv partner", "lead member", "consortium member")):
+            found.append("Consortium")
+        if any(k in clause_low for k in ("transporter", "fleet owner", "vehicle owner", "bus operator", "logistics provider", "carrier", "fleet operator")):
+            found.append("Transporter")
+        if any(k in clause_low for k in ("system integrator", "successful bidder", "selected bidder", "bidder", "contractor", "vendor", "msi", "implementing agency", "service provider")):
+            found.append("SI")
+        if any(k in clause_low for k in ("oem", "original equipment manufacturer", "manufacturer", "maf")):
+            found.append("OEM")
+        if any(k in clause_low for k in ("authority", "department", "purchaser", "procuring entity", "buyer", "tendering authority", "nodal agency")):
+            found.append("Authority")
+        return found
+
+    # Pass 1: inspect clauses containing explicit obligation verbs
+    obligation_clauses = [c for c in clauses if obligation_re.search(c)]
+    for cl in obligation_clauses:
+        actors = _match_actors_in_clause(cl.lower())
+        if len(actors) == 1:
+            return actors[0]
+        if len(actors) > 1:
+            # Consortium + SI/OEM together in a consortium clause resolves to Consortium
+            if "Consortium" in actors and set(actors).issubset({"Consortium", "SI", "OEM"}):
+                return "Consortium"
+            return "NEEDS_REVIEW"
+
+    # Pass 2: single-clause fallback when no explicit modal verb is present (e.g., table cell text)
+    if len(clauses) == 1:
+        actors = _match_actors_in_clause(clauses[0].lower())
+        if len(actors) == 1:
+            return actors[0]
+        if len(actors) > 1:
+            if "Consortium" in actors and set(actors).issubset({"Consortium", "SI", "OEM"}):
+                return "Consortium"
+            return "NEEDS_REVIEW"
+
+    return "Unspecified"
+
+
 def _extract_clause_heading(text: str, match_pos: int) -> str:
     """Finds the nearest preceding clause/section heading before match_pos."""
     prefix = text[:match_pos]
@@ -114,10 +172,84 @@ def _extract_verbatim_evidence(text: str, match_start: int, match_end: int, wind
 # Section 1: Overview & Scope Extraction (with Entity Separation)
 # ---------------------------------------------------------------------------
 
+def _interpret_dimension_with_gemma(
+    prompt_template: str,
+    evidence_items: Optional[List[Any]],
+    page_by_num: Dict[int, PageRecord],
+    max_tokens: int = 512,
+) -> Dict[str, Any]:
+    """Runs bounded Gemma 4 E2B structured extraction over dimension-specific RAG evidence
+    and deterministically verifies that cited pages and quotes exist in the source document."""
+    if not evidence_items:
+        return {}
+    try:
+        from backend.app.services.llm.answer_model_service import answer_model_service
+
+        blocks: List[str] = []
+        total_chars = 0
+        for item in evidence_items:
+            pg = getattr(item, "page_number", None) or (item.get("page_number") if isinstance(item, dict) else 1)
+            sec = getattr(item, "section_heading", None) or (item.get("section_heading") if isinstance(item, dict) else "Section")
+            raw = getattr(item, "raw_content", None) or getattr(item, "text", None) or (item.get("raw_content") if isinstance(item, dict) else "")
+            if not raw:
+                continue
+            snippet = f"[Page {pg} | {sec}]\n{str(raw)[:750]}"
+            if total_chars + len(snippet) > 3600:
+                break
+            blocks.append(snippet)
+            total_chars += len(snippet)
+
+        if not blocks:
+            return {}
+
+        prompt = prompt_template.format(evidence_text="\n\n".join(blocks))
+        resp = answer_model_service.generate_response(prompt=prompt, max_tokens=max_tokens, temperature=0.1)
+        m_json = re.search(r"\{.*\}", str(resp), re.S)
+        if not m_json:
+            return {}
+        parsed = json.loads(m_json.group(0))
+        if not isinstance(parsed, dict):
+            return {}
+
+        # Grounding verification: validate cited source_page & quote where present
+        verified: Dict[str, Any] = {}
+        for k, v in parsed.items():
+            if isinstance(v, dict):
+                sp = v.get("source_page")
+                try:
+                    sp_int = int(sp) if sp else 0
+                except (TypeError, ValueError):
+                    sp_int = 0
+                quote = str(v.get("quote") or "").strip()
+                if sp_int and sp_int in page_by_num:
+                    pg_low = page_by_num[sp_int].text.lower()
+                    if quote and len(quote) >= 12 and quote[:18].lower() not in pg_low:
+                        # Quote doesn't match cited page — check if it's on any retrieved page
+                        found_pg = next((p for p, rec in page_by_num.items() if quote[:18].lower() in rec.text.lower()), None)
+                        if found_pg:
+                            v["source_page"] = found_pg
+                        else:
+                            v["status"] = "NOT_VERIFIED"
+                    verified[k] = v
+                else:
+                    verified[k] = v
+            else:
+                verified[k] = v
+        return verified
+    except Exception as e:
+        logger.debug(f"[GEMMA_INTERPRETER] Skipped dimension interpretation: {e}")
+        return {}
+
+
 def extract_overview_facts(
-    records: List[PageRecord], anchors: Dict[str, Any], index: Optional[TenderDocumentIndex] = None
+    records: List[PageRecord],
+    anchors: Dict[str, Any],
+    index: Optional[TenderDocumentIndex] = None,
+    structure_index: Optional[Any] = None,
+    rag_evidence: Optional[List[Any]] = None,
+    use_llm: bool = False,
 ) -> Tuple[TenderOverview, TechnicalScopeAnalysis]:
-    """Extracts tender overview and technical scope deterministically with exact evidence citations."""
+    """Extracts tender overview and technical scope using Phase A structure + grounded Gemma interpretation."""
     if not records:
         empty_overview = TenderOverview()
         empty_scope = TechnicalScopeAnalysis()
@@ -126,6 +258,11 @@ def extract_overview_facts(
     default_page = records[0].page_number
     default_file = records[0].filename
     default_doc_id = records[0].document_id
+    page_by_num: Dict[int, PageRecord] = {r.page_number: r for r in records}
+    toc_pages: Set[int] = set(getattr(structure_index, "toc_pages", []) or [])
+    portal_pages: Set[int] = set(getattr(structure_index, "portal_instruction_pages", []) or [])
+    non_substantive = toc_pages | portal_pages
+    substantive_records = [r for r in records if r.page_number not in non_substantive] or records
 
     # Combine text from first 4 pages for header and identity extraction
     front_text = "\n".join([rec.text for rec in records[:4]])
@@ -301,17 +438,29 @@ def extract_overview_facts(
 
     # 2. Title
     title = "NOT FOUND"
-    # First check explicit brief description / name of work block (highest accuracy for e-tender formats)
-    m_brief = re.search(
-        r"(?:Brief description of material|Brief description of work|Brief Description of Goods)[\s.:\-\n]+((?:(?!\b(?:Tender Fee|Earnest Money Deposit|EMD|Estimated Cost|\d+\.\s*[A-Z]))[^\n\r]+(?:\n|$)){1,8})",
+    # Check explicit brief description / name of work / goods block first (before generic quotes)
+    m_name = re.search(
+        r"(?:Name of Goods|Name of Work|Name of the Item|Name of Item|Item Name|Title of Tender)[\s.|:\-\n]+([^\n\r]+(?:\n[^\n\r]+){0,3})",
         front_text,
         re.I,
     )
-    if m_brief:
-        cand_b = re.sub(r"\s+", " ", m_brief.group(1)).strip()
-        cand_b = re.sub(r"(?:Tender Fee|Earnest Money|Estimated Cost|\d+\.\s*Tender).*", "", cand_b, flags=re.I).strip()
-        if len(cand_b) >= 15:
-            title = cand_b
+    if m_name:
+        cand_title = _clean_text_span(m_name.group(1))
+        cand_title = re.sub(r"(?:The estimated amount|EMD Amount|Tender Notification No|Time for Supply).*", "", cand_title, flags=re.I).strip()
+        if len(cand_title) >= 4 and not cand_title.lower().startswith("section"):
+            title = cand_title
+
+    if title == "NOT FOUND":
+        m_brief = re.search(
+            r"(?:Brief description of material|Brief description of work|Brief Description of Goods)[\s.:\-\n]+((?:(?!\b(?:Tender Fee|Earnest Money Deposit|EMD|Estimated Cost|\d+\.\s*[A-Z]))[^\n\r]+(?:\n|$)){1,8})",
+            front_text,
+            re.I,
+        )
+        if m_brief:
+            cand_b = re.sub(r"\s+", " ", m_brief.group(1)).strip()
+            cand_b = re.sub(r"(?:Tender Fee|Earnest Money|Estimated Cost|\d+\.\s*Tender).*", "", cand_b, flags=re.I).strip()
+            if len(cand_b) >= 15:
+                title = cand_b
 
     # Check e-tender invitation sentence e.g. "e-Tender are invited for implementation of Supply..."
     if title == "NOT FOUND":
@@ -327,32 +476,42 @@ def extract_overview_facts(
             if len(cand_sent) >= 15:
                 title = cand_sent
 
-    # Check quoted title (e.g. BWC or CCTV full title in quotes, but strictly ignore short terms like "Similar Nature" or portal instructions)
+    # Check "Tender Document for ..." or "invites bids/tenders for ..." on front pages
     if title == "NOT FOUND":
-        m_quote = re.search(r'["“]([^"”]{15,350})["”]', front_text)
-        if m_quote:
-            cand_q = _clean_text_span(m_quote.group(1))
-            if (
-                len(cand_q) >= 15
-                and not cand_q.lower().startswith(("section", "annexure", "page", "similar nature"))
-                and not any(bp in cand_q.lower() for bp in ["online bidder enrollment", "cpp portal", "eprocure", "bidder enrollment", "terms and conditions"])
-            ):
-                title = cand_q
-
-    if title == "NOT FOUND":
-        m_name = re.search(
-            r"(?:Name of Goods|Name of Work|Name of the Item|Name of Item|Item Name|Title of Tender)[\s.:\-\n]+([^\n\r]+(?:\n[^\n\r]+){0,3})",
+        m_tdoc = re.search(
+            r"(?:Tender Document for|invites?\s+(?:sealed\s+)?bids?\s+for|invites?\s+(?:e-)?tenders?\s+for)\s+([^\n\r]{10,220}(?:\n[^\n\r]{4,120})?)",
             front_text,
             re.I,
         )
-        if m_name:
-            cand_title = _clean_text_span(m_name.group(1))
-            cand_title = re.sub(r"(?:The estimated amount|EMD Amount|Tender Notification No|Time for Supply).*", "", cand_title, flags=re.I).strip()
-            if len(cand_title) >= 4 and not cand_title.lower().startswith("section"):
-                title = cand_title
+        if m_tdoc:
+            cand_td = _clean_text_span(m_tdoc.group(1))
+            cand_td = re.sub(r"\s+(?:Tender No|Reference No|in two-?Bid System|at its office).*", "", cand_td, flags=re.I).strip()
+            if len(cand_td) >= 12 and not cand_td.lower().startswith(("section", "page", "part ")):
+                title = cand_td
+
+    # Check quoted title (ignore envelope labels and portal instructions)
+    if title == "NOT FOUND":
+        for m_quote in re.finditer(r'["“]([^"”]{15,350})["”]', front_text):
+            cand_q = _clean_text_span(m_quote.group(1))
+            q_low = cand_q.lower()
+            if (
+                len(cand_q) >= 15
+                and not q_low.startswith(("section", "annexure", "page", "similar nature", "no.1 ", "no.2 ", "part a", "part b", "envelope", "or "))
+                and not any(bp in q_low for bp in [
+                    "online bidder enrollment", "cpp portal", "eprocure", "bidder enrollment",
+                    "terms and conditions", "technical bid", "financial bid", "mark the envelope",
+                    "other important documents", "upload such documents", "directly submitted",
+                ])
+            ):
+                title = cand_q
+                break
 
     if title == "NOT FOUND":
-        m_emp = re.search(r"(?:Empanelment for [^\n\r,]+|Empanelment of [^\n\r,]+|Tender for [^\n\r,]+|e-Tender for [^\n\r,]+|RFP for [^\n\r,]+)", front_text, re.I)
+        m_emp = re.search(
+            r"(?:Empanelment for [^\n\r]{10,200}|Empanelment of [^\n\r]{10,200}|Tender for [^\n\r]{10,200}|e-Tender for [^\n\r]{10,200}|RFP for [^\n\r]{10,200}(?:\n[^\n\r]{4,120})?)",
+            front_text,
+            re.I,
+        )
         if m_emp:
             title = _clean_text_span(m_emp.group(0))
 
@@ -369,7 +528,7 @@ def extract_overview_facts(
     # 3. Tender Reference Number (Strict inline match; never jump across blank lines into addresses)
     tender_ref = "NOT FOUND"
     m_ref = re.search(
-        r"(?:Tender Notification No|Tender No\.?|NIT No\.?|Bid Document No|NIT/Bid Document No|Tender Reference)[\t :\-]+([A-Za-z0-9][A-Za-z0-9./\-_]{2,50})",
+        r"(?:Tender Notification No|Tender No\.?|NIT No\.?|RFP Enquiry No\.?|Enquiry No\.?|Bid Document No|NIT/Bid Document No|Tender Reference)[\t :.\-]+([A-Za-z0-9][A-Za-z0-9./\-_]{2,50})",
         front_text,
         re.I,
     )
@@ -411,9 +570,18 @@ def extract_overview_facts(
     tender_fee_page: Optional[int] = None
 
     def _is_plausible_emd_amount(cand: str) -> bool:
-        """Rejects truncated 1-2 digit bare numbers like 'Rs 1' or 'Rs 10' lacking scale units."""
+        """Rejects truncated 1-2 digit bare numbers (including .00 decimals) lacking scale units."""
         stripped = re.sub(r"(?:₹|Rs\.?|INR|/-\s*$|\s+)", "", cand, flags=re.I)
-        return not bool(re.fullmatch(r"\d{1,2}", stripped))
+        return not bool(re.fullmatch(r"\d{1,2}(?:\.\d+)?", stripped))
+
+    def _apply_header_unit(val_str: str, header_str: str) -> str:
+        """Propagates scale unit (Lakhs/Crores/Thousand) from column header if cell value lacks one."""
+        if re.search(r"\b(?:lakhs?|lacs?|crores?|crs?\.?|thousand)\b", val_str, re.I):
+            return val_str
+        m_hu = re.search(r"\b(lakhs?|lacs?|crores?|crs?\.?|thousands?)\b", header_str, re.I)
+        if m_hu:
+            return f"{val_str.strip()} {m_hu.group(1)}"
+        return val_str
 
     # Multi-column table scanning across candidate front pages (e.g. MP Police Page 2: Sr. No. | Name | Required EMD Rs. | Tender Fee Rs.)
     for rec in records[:10]:
@@ -428,59 +596,84 @@ def extract_overview_facts(
                 if tbl_headers and len(cells) == len(tbl_headers):
                     for h, v in zip(tbl_headers, cells):
                         hl = h.lower()
-                        if emd_val == "NOT FOUND" and any(k in hl for k in ("emd", "earnest money", "bid security")):
-                            cm = re.search(r"(?:₹|Rs\.?|INR)\s*[\d,]+(?:\.\d+)?(?:\s*(?:Lakhs?|Lacs?|Crores?|Crs?\.?|Thousand))?(?:\s*/-)?", v, re.I)
-                            if cm and _is_plausible_emd_amount(cm.group(0).strip()):
-                                emd_val = cm.group(0).strip()
-                                emd_page = rec.page_number
-                                emd_file = rec.filename
-                                emd_snip = f"{h}: {v}"
-                        if tender_fee == "NOT FOUND" and any(k in hl for k in ("tender fee", "cost of tender", "processing fee", "document fee")):
+                        if emd_val == "NOT FOUND" and any(k in hl for k in ("emd", "earnest money", "bid security")) and not any(dq in hl for dq in ("performance", "pbg", "turnover", "estimated", "solvency", "tender fee", "processing fee")):
                             cm = re.search(r"(?:₹|Rs\.?|INR)\s*[\d,]+(?:\.\d+)?(?:\s*(?:Lakhs?|Lacs?|Crores?|Crs?\.?|Thousand))?(?:\s*/-)?", v, re.I)
                             if cm:
-                                tender_fee = cm.group(0).strip()
+                                cand_emd = _apply_header_unit(cm.group(0).strip(), h)
+                                if _is_plausible_emd_amount(cand_emd):
+                                    emd_val = cand_emd
+                                    emd_page = rec.page_number
+                                    emd_file = rec.filename
+                                    emd_snip = f"{h}: {v}"
+                            elif re.search(r"\b(lakhs?|lacs?|crores?|crs?\.?)\b", h, re.I):
+                                m_bare = re.search(r"^\s*([\d,]+(?:\.\d+)?)\s*$", v)
+                                if m_bare:
+                                    emd_val = _apply_header_unit(f"Rs. {m_bare.group(1)}", h)
+                                    emd_page = rec.page_number
+                                    emd_file = rec.filename
+                                    emd_snip = f"{h}: {v}"
+                        if tender_fee == "NOT FOUND" and any(k in hl for k in ("tender fee", "cost of tender", "processing fee", "document fee")) and not any(dq in hl for dq in ("emd", "earnest", "turnover", "estimated", "security")):
+                            cm = re.search(r"(?:₹|Rs\.?|INR)\s*[\d,]+(?:\.\d+)?(?:\s*(?:Lakhs?|Lacs?|Crores?|Crs?\.?|Thousand))?(?:\s*/-)?", v, re.I)
+                            if cm:
+                                tender_fee = _apply_header_unit(cm.group(0).strip(), h)
                                 tender_fee_page = rec.page_number
                             else:
                                 cm_num = re.search(r"(\d{3,6}\s*\+\s*\d{3,6}|\b\d{3,6}(?:\.\d+)?\b)", v)
                                 if cm_num:
-                                    tender_fee = f"Rs. {cm_num.group(1).strip()}"
+                                    tender_fee = _apply_header_unit(f"Rs. {cm_num.group(1).strip()}", h)
                                     tender_fee_page = rec.page_number
             else:
                 tbl_headers = None
 
+    _emd_disqualifiers = (
+        "tender fee", "processing fee", "document fee", "cost of tender",
+        "estimated value", "estimated cost", "turnover", "performance security",
+        "performance bank guarantee", "pbg", "solvency", "net worth",
+    )
     if emd_val == "NOT FOUND":
         for rec in records:
-            flat_rec = _clean_text_span(rec.text)
-            m_emd = re.search(
-                r"(?:EMD Amount|Earnest Money Deposit|Bid Security|EMD)[\s.:\-=]*?(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?(?:\s*(?:Lakhs?|Lacs?|Crores?|Crs?\.?|Thousand))?(?:\s*\([^)]+\))?)",
-                flat_rec,
-                re.I,
-            )
-            if m_emd and any(c.isdigit() for c in m_emd.group(1)):
-                _cand_emd = f"Rs. {m_emd.group(1).strip()}" if not m_emd.group(1).strip().startswith("Rs") else m_emd.group(1).strip()
-                if _is_plausible_emd_amount(_cand_emd):
-                    emd_val = _cand_emd
-                    emd_page = rec.page_number
-                    emd_file = rec.filename
-                    emd_snip = _clean_text_span(m_emd.group(0))[:200]
-                    break
-            # Reverse format: sum of Rs. 1,25,000/- ... deposited as Earnest Money
-            m_emd_rev = re.search(
-                r"(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?(?:\s*(?:Lakhs?|Lacs?|Crores?|Crs?\.?|Thousand))?(?:\s*\([^)]+\))?(?:\s*/-)?)(?:[^\n\r.]|\.(?=\d)){0,100}?(?:deposited as Earnest Money|towards EMD|as Earnest Money|as EMD)",
-                flat_rec,
-                re.I,
-            )
-            if m_emd_rev and any(c.isdigit() for c in m_emd_rev.group(1)):
-                v_c = re.sub(r"/-\s*$", "", m_emd_rev.group(1).strip())
-                _cand_emd = f"Rs. {v_c}" if not v_c.startswith("Rs") else v_c
-                if _is_plausible_emd_amount(_cand_emd):
-                    emd_val = _cand_emd
-                    emd_page = rec.page_number
-                    emd_file = rec.filename
-                    emd_snip = _clean_text_span(m_emd_rev.group(0))[:200]
+            clauses = _split_clauses(rec.text or "")
+            for cl in clauses:
+                cl_low = cl.lower()
+                if not any(k in cl_low for k in ("emd", "earnest money", "bid security")):
+                    continue
+                m_emd = re.search(
+                    r"(?:EMD Amount|Earnest Money Deposit|Bid Security|EMD)(?:\s*\([^)]{1,35}\))?(?:[\s.:\-=]|is|of|shall\s+be|amount|payable){0,35}?(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?(?:\s*(?:Lakhs?|Lacs?|Crores?|Crs?\.?|Thousand))?(?:\s*\([^)]+\))?)",
+                    cl,
+                    re.I,
+                )
+                if m_emd and any(c.isdigit() for c in m_emd.group(1)):
+                    between = cl[m_emd.start():m_emd.end()].lower()
+                    if not any(dq in between for dq in _emd_disqualifiers):
+                        _cand_emd = f"Rs. {m_emd.group(1).strip()}" if not m_emd.group(1).strip().startswith("Rs") else m_emd.group(1).strip()
+                        if _is_plausible_emd_amount(_cand_emd):
+                            emd_val = _cand_emd
+                            emd_page = rec.page_number
+                            emd_file = rec.filename
+                            emd_snip = _clean_text_span(cl)[:200]
+                            break
+                # Reverse format: sum of Rs. 1,25,000/- ... deposited as Earnest Money
+                m_emd_rev = re.search(
+                    r"(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?(?:\s*(?:Lakhs?|Lacs?|Crores?|Crs?\.?|Thousand))?(?:\s*\([^)]+\))?(?:\s*/-)?)(?:[^\n\r.]|\.(?=\d)){0,100}?(?:deposited as Earnest Money|towards EMD|as Earnest Money|as EMD)",
+                    cl,
+                    re.I,
+                )
+                if m_emd_rev and any(c.isdigit() for c in m_emd_rev.group(1)):
+                    between = cl[m_emd_rev.start():m_emd_rev.end()].lower()
+                    if not any(dq in between for dq in _emd_disqualifiers):
+                        v_c = re.sub(r"/-\s*$", "", m_emd_rev.group(1).strip())
+                        _cand_emd = f"Rs. {v_c}" if not v_c.startswith("Rs") else v_c
+                        if _is_plausible_emd_amount(_cand_emd):
+                            emd_val = _cand_emd
+                            emd_page = rec.page_number
+                            emd_file = rec.filename
+                            emd_snip = _clean_text_span(cl)[:200]
+                            break
+            if emd_val != "NOT FOUND":
                 break
 
     # 6. Tender Fee
+    _fee_disqualifiers = ("emd", "earnest money", "bid security", "estimated value", "turnover", "performance security", "pbg")
     if tender_fee == "NOT FOUND":
         tender_fee_page: Optional[int] = None
         for rec in records:
@@ -494,19 +687,70 @@ def extract_overview_facts(
                 tender_fee = "Nil / Free (No tender fee required)"
                 tender_fee_page = rec.page_number
                 break
-            m_fee = re.search(
-                r"(?:Tender Fee|Cost of Tender(?: documents?)?|Processing Fee)[^\n\r₹:]{0,50}?(?:[:\-–\s]+)?(?:₹|Rs\.?|INR)[^\S\r\n]*([\d,]+(?:\.\d+)?(?:\s*(?:Lakh|Thousand))?(?:\s*/-)?)",
-                rec.text,
-                re.I,
-            )
-            if m_fee and any(c.isdigit() for c in m_fee.group(1)):
-                cand_fee = m_fee.group(1).strip()
-                # Guard against table serial number '1' on adjacent line
-                if cand_fee == "1" and not re.search(r"\b(?:Rupees?|Rs\.?|₹)\s*1\b", m_fee.group(0)):
-                    continue
-                tender_fee = f"Rs. {cand_fee}" if not cand_fee.startswith("Rs") else cand_fee
-                tender_fee_page = rec.page_number
+            clauses = _split_clauses(rec.text or "")
+            for cl in clauses:
+                m_fee = re.search(
+                    r"(?:Tender Fee|Cost of Tender(?: documents?)?|Processing Fee)[^\n\r₹:]{0,50}?(?:[:\-–\s]+)?(?:₹|Rs\.?|INR)[^\S\r\n]*([\d,]+(?:\.\d+)?(?:\s*(?:Lakh|Thousand))?(?:\s*/-)?)",
+                    cl,
+                    re.I,
+                )
+                if m_fee and any(c.isdigit() for c in m_fee.group(1)):
+                    between = cl[m_fee.start():m_fee.end()].lower()
+                    if any(dq in between for dq in _fee_disqualifiers):
+                        continue
+                    cand_fee = m_fee.group(1).strip()
+                    # Guard against table serial number '1' on adjacent line
+                    if cand_fee == "1" and not re.search(r"\b(?:Rupees?|Rs\.?|₹)\s*1\b", m_fee.group(0)):
+                        continue
+                    tender_fee = f"Rs. {cand_fee}" if not cand_fee.startswith("Rs") else cand_fee
+                    tender_fee_page = rec.page_number
+                    break
+            if tender_fee != "NOT FOUND":
                 break
+
+    # Column-stacked OCR NIT table fallback (labels stacked above currency values on front pages)
+    if emd_val == "NOT FOUND" or tender_fee == "NOT FOUND":
+        for rec in records[:4]:
+            r_txt = rec.text or ""
+            r_low = r_txt.lower()
+            has_fee_lbl = any(k in r_low for k in ("tender fee", "cost of tender"))
+            has_emd_lbl = any(k in r_low for k in ("earnest money", "emd"))
+            if not (has_fee_lbl or has_emd_lbl):
+                continue
+            rs_vals = [
+                m.group(0).strip()
+                for m in re.finditer(r"(?:Rs\.?|INR|₹)\s*[\d,]+(?:\.\d+)?(?:\s*/-)?", r_txt, re.I)
+                if _is_plausible_emd_amount(m.group(0))
+            ]
+            if has_fee_lbl and has_emd_lbl and len(rs_vals) >= 2:
+                fee_pos = r_low.find("tender fee") if "tender fee" in r_low else r_low.find("cost of tender")
+                emd_pos = r_low.find("earnest money") if "earnest money" in r_low else r_low.find("emd")
+                if fee_pos < emd_pos:
+                    if tender_fee == "NOT FOUND":
+                        tender_fee = rs_vals[0]
+                        tender_fee_page = rec.page_number
+                    if emd_val == "NOT FOUND":
+                        emd_val = rs_vals[1]
+                        emd_page = rec.page_number
+                        emd_file = rec.filename
+                        emd_snip = f"Tender Notice NIT values (Page {rec.page_number}): {rs_vals[1]}"
+                else:
+                    if emd_val == "NOT FOUND":
+                        emd_val = rs_vals[0]
+                        emd_page = rec.page_number
+                        emd_file = rec.filename
+                        emd_snip = f"Tender Notice NIT values (Page {rec.page_number}): {rs_vals[0]}"
+                    if tender_fee == "NOT FOUND":
+                        tender_fee = rs_vals[1]
+                        tender_fee_page = rec.page_number
+            elif has_emd_lbl and not has_fee_lbl and emd_val == "NOT FOUND" and rs_vals:
+                emd_val = rs_vals[0]
+                emd_page = rec.page_number
+                emd_file = rec.filename
+                emd_snip = f"Tender Notice EMD (Page {rec.page_number}): {rs_vals[0]}"
+            elif has_fee_lbl and not has_emd_lbl and tender_fee == "NOT FOUND" and rs_vals:
+                tender_fee = rs_vals[0]
+                tender_fee_page = rec.page_number
 
     # 7. Dates: Submission Deadline, Publishing Date, Opening Date, Financial Bid Opening
     deadline = "NOT FOUND"
@@ -519,18 +763,26 @@ def extract_overview_facts(
     financial_bid_opening_date = "NOT FOUND"
     financial_bid_opening_page: Optional[int] = None
 
-    # Scan candidate pages across the document for critical dates (not restricted to records[:6])
+    # Scan candidate substantive pages across the document for critical dates (exclude TOC/portal help)
     candidate_date_records = [
-        rec for rec in records
+        rec for rec in substantive_records
         if any(dk in rec.text.lower() for dk in ("submission", "deadline", "closing date", "due date", "opening", "publishing", "issue date", "issuance"))
-    ][:25] or records[:15]
+    ][:25] or substantive_records[:15]
 
     for rec in candidate_date_records:
         if deadline == "NOT FOUND":
-            m_dl = re.search(r"(?:Last date (?:&|and) time (?:for|of) (?:bid )?submission|Bid Submission End|Closing Date|Bid Submission Deadline|Deadline for submission of bids|closing of submission of tender)[\s.:\-\n]*([^\n\r]+)", rec.text, re.I)
+            m_dl = re.search(r"(?:Last date (?:&|and) time (?:for|of) (?:bid )?submission|Last Date for Submission of RFP|Online Bid Submission End Date|Bid Submission End(?:\s*Date)?|Closing Date|Bid Submission Deadline|Deadline for submission of bids|closing of submission of tender)[^\n\r|:]*[\s|:\-\n]*([^\n\r]+)", rec.text, re.I)
+            if not m_dl:
+                # Handle PyMuPDF table layout where label is on one line and date is on the next line
+                m_dl_nl = re.search(r"(?:Online Bid Submission End Date|Bid Submission End Date|Last Date (?:for|of) Submission)\s*\n\s*([^\n\r]+)", rec.text, re.I)
+                if m_dl_nl:
+                    m_dl = m_dl_nl
             if m_dl:
-                dm = _DATE_PATTERN.search(m_dl.group(1))
-                if dm:
+                dl_line = m_dl.group(1)
+                # If a date range is given (e.g. "Dt. 25-08-2026 to 19-09-2026 at 3:00 PM"), take the closing (last) date
+                all_dm = list(_DATE_PATTERN.finditer(dl_line))
+                if all_dm:
+                    dm = all_dm[-1]
                     deadline = dm.group(1).strip()
                     deadline_page = rec.page_number
                     deadline_snip = _extract_verbatim_evidence(rec.text, m_dl.start(), m_dl.end())
@@ -548,7 +800,9 @@ def extract_overview_facts(
                         pub_date = cand_pub
                         pub_date_page = rec.page_number
         if open_date == "NOT FOUND":
-            m_op = re.search(r"(?:Technical Bid Opening|Opening of Technical Bid|Bid Opening Date|Envelope-1.*?Bid Opening|opening of technical bid)[\s.:\-\n]*([^\n\r]+)", rec.text, re.I)
+            m_op = re.search(r"(?:Technical Bid Opening|Opening of Technical Bid|Date of opening technical bid|Bid Opening Date|Envelope-1.*?Bid Opening|opening of technical bid)[^\n\r|:]*[\s.|:\-\n]*([^\n\r]+)", rec.text, re.I)
+            if not m_op:
+                m_op = re.search(r"(?:Technical Bid Opening|Opening of Technical Bid|Date of opening technical bid|Bid Opening Date)\s*\n\s*([^\n\r]+)", rec.text, re.I)
             if m_op:
                 dm = _DATE_PATTERN.search(m_op.group(1))
                 if dm:
@@ -562,22 +816,70 @@ def extract_overview_facts(
                     financial_bid_opening_date = dm.group(1).strip()
                     financial_bid_opening_page = rec.page_number
 
-    # Evidence-backed Anchor Preservation: If local regex extraction did not find the dates/values, inherit valid anchor values
+    # Column-stacked NIT date fallback (e.g. "Due Date of Opening" stacked above "02/03/2021, 3 PM" / "03/03/2021, 11AM")
+    if deadline == "NOT FOUND" or open_date == "NOT FOUND":
+        for rec in records[:4]:
+            r_txt = rec.text or ""
+            r_low = r_txt.lower()
+            if "due date" in r_low or "opening" in r_low or "last date" in r_low:
+                dt_lines = [
+                    ln.strip() for ln in r_txt.splitlines()
+                    if re.search(r"\b\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}\b", ln)
+                    and not re.search(r"(?:^\s*date\s*:|\b(?:dated|date-|enquiry\s*no|tender\s*no|nit\s*no|availability|queries|pre-bid|corrigendum|download\s*start|submission\s*start|clarification\s*start)\b)", ln, re.I)
+                ]
+                if len(dt_lines) >= 2:
+                    if deadline == "NOT FOUND":
+                        all_d0 = list(_DATE_PATTERN.finditer(dt_lines[0]))
+                        deadline = all_d0[-1].group(1).strip() if all_d0 else dt_lines[0]
+                        deadline_page = rec.page_number
+                        deadline_snip = f"NIT Due Date (Page {rec.page_number}): {dt_lines[0]}"
+                    if open_date == "NOT FOUND":
+                        clean_op = dt_lines[1].replace("IIAM", "11AM")
+                        all_d1 = list(_DATE_PATTERN.finditer(clean_op))
+                        open_date = all_d1[-1].group(1).strip() if all_d1 else clean_op
+                        open_date_page = rec.page_number
+                elif len(dt_lines) == 1 and deadline == "NOT FOUND":
+                    all_d0 = list(_DATE_PATTERN.finditer(dt_lines[0]))
+                    deadline = all_d0[-1].group(1).strip() if all_d0 else dt_lines[0]
+                    deadline_page = rec.page_number
+                    deadline_snip = f"NIT Due Date (Page {rec.page_number}): {dt_lines[0]}"
+
+    # Evidence-backed Anchor Preservation: If local regex extraction did not find the dates/values, inherit valid anchor values and their physical PDF page numbers
     if deadline == "NOT FOUND" and anchors.get("submission_deadline") and anchors.get("submission_deadline") not in ("Not specified", "NOT_FOUND"):
         deadline = str(anchors.get("submission_deadline"))
+        if anchors.get("submission_deadline_page"):
+            deadline_page = int(anchors["submission_deadline_page"])
+        else:
+            dl_tok = deadline.split()[0]
+            for r_pg in records:
+                if dl_tok and dl_tok in (r_pg.text or ""):
+                    deadline_page = r_pg.page_number
+                    break
+        if anchors.get("submission_deadline_evidence"):
+            deadline_snip = str(anchors["submission_deadline_evidence"])[:220]
     if pub_date == "NOT FOUND" and (anchors.get("tender_publication_date") or anchors.get("publication_date")) and (anchors.get("tender_publication_date") or anchors.get("publication_date")) not in ("Not specified", "NOT_FOUND"):
         cand_anchor_pub = str(anchors.get("tender_publication_date") or anchors.get("publication_date"))
         m_yr = re.search(r"\b(19\d\d|20[0-1]\d|20[2-4]\d)\b", cand_anchor_pub)
         if not (m_yr and int(m_yr.group(1)) < 2020):
             pub_date = cand_anchor_pub
+            if anchors.get("tender_publication_page"):
+                pub_date_page = int(anchors["tender_publication_page"])
     if open_date == "NOT FOUND" and (anchors.get("technical_bid_opening_date") or anchors.get("bid_opening_date")) and (anchors.get("technical_bid_opening_date") or anchors.get("bid_opening_date")) not in ("Not specified", "NOT_FOUND"):
         open_date = str(anchors.get("technical_bid_opening_date") or anchors.get("bid_opening_date"))
+        if anchors.get("technical_bid_opening_page"):
+            open_date_page = int(anchors["technical_bid_opening_page"])
     if emd_val == "NOT FOUND" and anchors.get("emd_value") and anchors.get("emd_value") not in ("Not specified", "NOT_FOUND"):
         _cand_anchor_emd = str(anchors.get("emd_value")).strip()
         if _is_plausible_emd_amount(_cand_anchor_emd):
             emd_val = _cand_anchor_emd
+            if anchors.get("emd_page"):
+                emd_page = int(anchors["emd_page"])
+            if anchors.get("emd_evidence"):
+                emd_snip = str(anchors["emd_evidence"])[:220]
     if est_val == "NOT FOUND" and anchors.get("estimated_value") and anchors.get("estimated_value") not in ("Not specified", "NOT_FOUND"):
         est_val = str(anchors.get("estimated_value"))
+        if anchors.get("estimated_value_page"):
+            est_page = int(anchors["estimated_value_page"])
     if tender_ref == "NOT FOUND" and anchors.get("tender_id") and anchors.get("tender_id") not in ("Not specified", "NOT_FOUND"):
         _cand_tid = str(anchors.get("tender_id")).strip()
         if len(_cand_tid) <= 60 and len(_cand_tid.split()) <= 5:
@@ -622,25 +924,27 @@ def extract_overview_facts(
                 warr_page = rec.page_number
                 warr_snip = _clean_text_span(m_pwarr.group(0))[:200]
 
-    # Second pass: standard fallback extractors if not matched above
-    for rec in records:
+    # Second pass: standard fallback extractors on substantive pages (never match pre-bid query windows as delivery!)
+    for rec in substantive_records:
         txt = rec.text
         flat_txt = _clean_text_span(txt)
 
         # Delivery
         if delivery_period == "NOT FOUND":
-            # 1. Look for explicit completion / delivery day clauses (e.g. "completed within 60+7 days", "within 60 days", "within forty five (45) days")
+            # 1. Look for explicit completion / delivery day clauses (excluding pre-bid query / clarification deadlines)
             m_comp_days = re.search(
                 r"(?:supply & installation[^\n\r.:;]*?completed within|completed within|supply and delivery within|delivery within|within a period of)\s*([0-9]+(?:\s*\+\s*[0-9]+)?\s*days|\b[a-zA-Z\s\-]+(?:\(\d+\))?\s*days)",
                 txt,
                 re.I,
             )
             if m_comp_days and any(ch.isdigit() for ch in m_comp_days.group(1)):
-                d_cand = m_comp_days.group(1).strip()
-                delivery_period = f"Within {d_cand}"
-                deliv_page = rec.page_number
-                deliv_snip = _clean_text_span(m_comp_days.group(0))[:200]
-            else:
+                pre_ctx = txt[max(0, m_comp_days.start() - 80):m_comp_days.start()].lower()
+                if not any(q_cue in pre_ctx for q_cue in ("query", "queries", "clarification", "floating of inquiry", "pre-bid")):
+                    d_cand = m_comp_days.group(1).strip()
+                    delivery_period = f"Within {d_cand}"
+                    deliv_page = rec.page_number
+                    deliv_snip = _clean_text_span(m_comp_days.group(0))[:200]
+            if delivery_period == "NOT FOUND":
                 # Milestone completion table e.g. Page 15 of BWC (60 days supply + 7 days ATP = 67 days)
                 m_mstone = re.search(
                     r"(?:Supply,\s*Installation\s*and\s*Commissioning)[^\n\r.:]*?(?:on or before\s*)?(\d+)\s*days.*?(?:ATP|Trial run)[^\n\r.:]*?(?:minimum\s*)?(\d+)\s*days",
@@ -655,9 +959,9 @@ def extract_overview_facts(
                     deliv_snip = _clean_text_span(m_mstone.group(0))[:200]
                 else:
                     m_del_fb = re.search(
-                        r"(?:Time for Supply of item|Delivery Schedule expected|delivery period|complete the delivery|time schedule for completion|delivery and deployment)[^\n\r.:]*?(\d+\s*(?:days?|weeks?|months?)|within\s*[\d\w\s\-]+(?:days?|weeks?|months?)|One month|Two months)",
+                        r"(?:Time for Supply of item|Delivery Schedule expected(?:\s+after\s+the\s+release\s+of\s+a\s+Purchase\s+order\s*(?:\([^\)]+\))?)?|delivery period|complete the delivery|time schedule for completion|delivery and deployment)[^\n\r]*?(\d+\s*(?:days?|weeks?|months?)|within\s*[\d\w\s\-]+(?:days?|weeks?|months?)|One month|Two months)",
                         txt,
-                        re.I,
+                        re.I | re.S,
                     )
                     if m_del_fb:
                         delivery_period = m_del_fb.group(1).strip()
@@ -688,9 +992,9 @@ def extract_overview_facts(
                 warr_snip = _clean_text_span(m_warr_sys.group(0))[:200]
             elif warranty_period == "NOT FOUND":
                 m_warr = re.search(
-                    r"(\d+[- ]*(?:years?|months?)\s*(?:comprehensive)?\s*(?:onsite\s*)?warranty|\d+\s*(?:years?|months?)\s*warranty|warranty period[^\n\r.:]*?\d+\s*(?:years?|months?)|warranty[^\n\r.:]*?commences for \w+\s*(?:years?|months?))",
+                    r"(\d+[- ]*(?:years?|months?)\s*(?:comprehensive)?\s*(?:onsite\s*)?warranty|\d+\s*(?:years?|months?)\s*warranty|warranty period\s*(?:\([^\)]+\))?[\s:]*\d+\s*(?:years?|months?)|warranty\s*(?:for\s+a\s+period\s+of|period[^\n\r.:]*?)\s*(?:\d+\s*(?:\([^\)]+\)\s*)?|(?:three|five)\s*)(?:years?|months?))",
                     txt,
-                    re.I,
+                    re.I | re.S,
                 )
                 if m_warr:
                     warranty_period = m_warr.group(1).strip()
@@ -800,6 +1104,35 @@ def extract_overview_facts(
                 emd_val = emd_reqs[0].extracted_value
                 emd_page = emd_reqs[0].source_page_number
 
+    # Stage D: Gemma Semantic Interpretation for Overview & Timeline (grounded against page_by_num)
+    if use_llm and rag_evidence:
+        from .intelligence_prompts import OVERVIEW_TIMELINE_EXTRACTION_PROMPT
+        gemma_ov = _interpret_dimension_with_gemma(OVERVIEW_TIMELINE_EXTRACTION_PROMPT, rag_evidence, page_by_num, max_tokens=512)
+        if gemma_ov:
+            def _gval(k: str) -> Tuple[Optional[str], Optional[int]]:
+                item = gemma_ov.get(k)
+                if isinstance(item, dict) and item.get("status") == "VERIFIED" and item.get("value"):
+                    sp = int(item.get("source_page") or 0)
+                    if sp in page_by_num:
+                        return str(item["value"]).strip(), sp
+                return None, None
+
+            g_title, _ = _gval("tender_title")
+            if g_title and (title == "NOT FOUND" or "other important documents" in title.lower() or title.lower().startswith("or ")):
+                title = g_title
+            g_dl, g_dl_p = _gval("submission_deadline")
+            if g_dl and deadline == "NOT FOUND":
+                deadline, deadline_page = g_dl, g_dl_p or deadline_page
+            g_del, g_del_p = _gval("delivery_period")
+            if g_del and delivery_period == "NOT FOUND":
+                delivery_period, deliv_page = g_del, g_del_p or deliv_page
+            g_cd, _ = _gval("contract_duration")
+            if g_cd and contract_duration == "NOT FOUND":
+                contract_duration = g_cd
+            g_warr, g_warr_p = _gval("warranty_period")
+            if g_warr and warranty_period == "NOT FOUND":
+                warranty_period, warr_page = g_warr, g_warr_p or warr_page
+
     overview = TenderOverview(
         department_organization=authority,
         sub_department_consignee=sub_department,
@@ -858,6 +1191,7 @@ def extract_overview_facts(
                         source_page=rec.page_number,
                         source_file=rec.filename,
                         document_id=rec.document_id,
+
                     )
                 )
                 break
@@ -876,6 +1210,10 @@ def extract_overview_facts(
             )
         )
 
+    for sc in scope_items:
+        if getattr(sc, "responsible_party", "Unspecified") == "Unspecified":
+            sc.responsible_party = _detect_responsible_party(sc.description or sc.purpose)
+
     scope = TechnicalScopeAnalysis(
         overview=f"Implementation scope covering {title}.",
         scope_items=scope_items,
@@ -893,50 +1231,184 @@ def extract_overview_facts(
 # ---------------------------------------------------------------------------
 
 def extract_eligibility_conditions(
-    records: List[PageRecord], index: TenderDocumentIndex
+    records: List[PageRecord],
+    index: Optional[TenderDocumentIndex] = None,
+    structure_index: Optional[Any] = None,
+    doc_hash: Optional[str] = None,
+    use_llm: bool = False,
 ) -> EligibilityAnalysis:
-    """Extracts pre-qualification criteria with strict Entity & Role Decomposition (Bidder vs. OEM vs. CSP)."""
+    """Extracts pre-qualification criteria using Phase A structure context, entity/exemption separation, and evidence verification."""
     if not records:
-        return EligibilityAnalysis()
+        return EligibilityAnalysis(verification_status="NOT SPECIFIED")
 
     default_page = records[0].page_number
     default_file = records[0].filename
     default_doc_id = records[0].document_id
+    page_by_num: Dict[int, PageRecord] = {r.page_number: r for r in records}
 
-    main_bidder_turnover = "NOT FOUND"
-    avg_turnover = "NOT FOUND"
-    csp_turnover = "NOT FOUND"
-    oem_turnover = "NOT FOUND"
+    # Build or reuse Phase A TenderStructureIndex
+    if structure_index is None:
+        try:
+            from .structure_engine import structure_engine
+            structure_index = structure_engine.discover_structure(
+                [{"page_number": r.page_number, "text": r.text} for r in records],
+                document_id=str(default_doc_id or "doc"),
+                filename=str(default_file or "tender.pdf"),
+            )
+        except Exception:
+            structure_index = None
+
+    toc_pages: Set[int] = set(getattr(structure_index, "toc_pages", []) or [])
+    portal_pages: Set[int] = set(getattr(structure_index, "portal_instruction_pages", []) or [])
+    exemption_pages: Set[int] = set(getattr(structure_index, "exemption_pages", []) or [])
+    non_substantive_pages = toc_pages | portal_pages
+    substantive_records = [r for r in records if r.page_number not in non_substantive_pages]
+    if not substantive_records:
+        substantive_records = records
+
+    def _is_exemption_context(text_chunk: str, page_num: int) -> bool:
+        if page_num in exemption_pages:
+            return True
+        low = text_chunk.lower()
+        has_ex_actor = any(k in low for k in ("startup", "start-up", "dpiit", "mse", "msme", "micro and small", "nsic", "udyam"))
+        has_ex_cue = any(k in low for k in ("not exceeding", "exemption", "relaxation", "prior turnover", "prior experience", "definition of startup"))
+        return has_ex_actor and has_ex_cue
+
+    def _is_subordinate_explanatory_note(text_chunk: str) -> bool:
+        """Detects subordinate definitions, notes, or 'mentioned above' continuations."""
+        low = text_chunk.strip().lower()
+        return bool(
+            re.match(r"^(?:note\s*[:\-]|explanation\s*[:\-]|for\s+the\s+purpose\s+of\b|the\s+work\s+[“\"']?executed[”\"']?\s+mentioned\s+above|in\s+case\s+of\s+orders\s+under\s+execution)", low)
+            or ("mentioned above" in low[:140] and not re.search(r"\b(?:bidder|tenderer)\s+(?:shall|should|must)\s+have\b", low[:140]))
+        )
+
+    def _is_submission_instruction_or_leadin(text_chunk: str) -> bool:
+        """Distinguishes pure bid-submission/portal mechanics or list lead-ins from bidder qualification criteria."""
+        stripped = text_chunk.strip()
+        low = stripped.lower()
+        # List lead-ins like "The Technical Bid should contain the following documents:"
+        if stripped.endswith(":") and len(stripped) < 120 and any(k in low for k in ("following documents", "following details", "should contain", "shall contain")):
+            return True
+        # Submission mechanics (covers, PDF format, portal upload) without substantive QR/statutory/declaration terms
+        is_sub_mech = any(k in low for k in (
+            "submitted in two covers",
+            "two covers",
+            "in pdf format through",
+            "through the e-tendering portal",
+            "through e-procurement portal",
+            "envelop no.",
+            "envelope no.",
+            "sealed envelope",
+        ))
+        has_substantive_qr = any(k in low for k in (
+            "turnover",
+            "experience",
+            "similar",
+            "blacklist",
+            "debar",
+            "gst",
+            "pan",
+            "license",
+            "integrity pact",
+            "performance security",
+            "emd",
+            "earnest money",
+            "oem",
+            "manufacturer",
+            "iso",
+            "net worth",
+            "solvency",
+            "compliance statement",
+        ))
+        return is_sub_mech and not has_substantive_qr
+
+    def _resolve_clause_note(text_chunk: str) -> Optional[str]:
+        if structure_index is None or not hasattr(structure_index, "resolve_clause_reference"):
+            return None
+        m_ref = re.search(r"(?:clause|cl\.?)\s*(?:no\.?\s*)?\d+(?:\.\d+)*\s*(?:of\s+(?:gcc|scc|itb))?", text_chunk, re.I)
+        if not m_ref:
+            return None
+        resolved = structure_index.resolve_clause_reference(m_ref.group(0))
+        if resolved and resolved.get("body"):
+            return f"Resolved {resolved.get('scope', 'Clause')} {resolved.get('clause_number')} (Page {resolved.get('page_number')}): {resolved['body'][:240]}"
+        return None
+
+    main_bidder_turnover = "NOT SPECIFIED"
+    avg_turnover = "NOT SPECIFIED"
+    csp_turnover = "NOT SPECIFIED"
+    oem_turnover = "NOT SPECIFIED"
     turnover_breakdown: List[Dict[str, Any]] = []
     turnover_page: Optional[int] = None
     fin_eligibility_page: Optional[int] = None
 
-    similar_experience = "NOT FOUND"
+    similar_experience = "NOT SPECIFIED"
     similar_work_page: Optional[int] = None
-    min_project_value = "NOT FOUND"
-    consortium_status = "NOT FOUND"
+    similar_work_clause: Optional[str] = None
+    experience_candidates: List[Tuple[int, int, Optional[str], str, Optional[str]]] = []  # (score, page, clause, text, sec_heading)
+    experience_notes: List[Tuple[int, str]] = []
+    min_project_value = "NOT SPECIFIED"
+    consortium_status = "NOT SPECIFIED"
     oem_auth_mandatory = False
+    oem_auth_status = "NOT SPECIFIED"
+    oem_auth_note: Optional[str] = None
+    oem_auth_page: Optional[int] = None
+    non_blacklisting_found = False
+    non_blacklisting_page: Optional[int] = None
 
     conditions: List[EligibilityCondition] = []
+    startup_exemptions: List[Dict[str, Any]] = []
     seen_categories: Set[str] = set()
     seen_clause_keys: Set[Tuple[int, str]] = set()
+    seen_req_fps: Set[str] = set()
 
     # -----------------------------------------------------------------------
-    # Step 1: Dynamic Scoped Extraction from ELIGIBILITY_AND_QUALIFICATION Section
+    # Step 1: Structure-Scoped Extraction from Eligibility / QR Sections
     # -----------------------------------------------------------------------
-    elig_records = [r for r in records if getattr(r, "standard_section_name", None) == "ELIGIBILITY_AND_QUALIFICATION"]
-    if not elig_records:
-        elig_records = [
-            r for r in records
-            if any(k in r.text.lower() for k in ("bidder's eligibility criteria", "pre-qualification criteria", "qualifying requirements", "eligibility criteria"))
-            and not any(bad in r.text.lower() for bad in ("table of contents", "bill of material", "checklist for eligibility"))
-        ]
+    elig_section_types = {
+        "ELIGIBILITY_AND_QUALIFICATION",
+        "FINANCIAL_ELIGIBILITY",
+        "TECHNICAL_ELIGIBILITY",
+        "PRE_QUALIFICATION_CRITERIA",
+    }
+    elig_records: List[PageRecord] = []
+    for r in substantive_records:
+        if r.page_number in exemption_pages:
+            continue
+        sec_node = structure_index.get_section_for_page(r.page_number) if structure_index else None
+        sec_type_val = sec_node.standard_section_name.value if sec_node else getattr(r, "standard_section_name", None)
+        low_r = r.text.lower()
+        if sec_type_val in elig_section_types:
+            elig_records.append(r)
+        elif any(k in low_r for k in (
+            "bidder's eligibility criteria",
+            "bidder’s eligibility criteria",
+            "pre-qualification criteria",
+            "qualifying requirements",
+            "eligibility criteria",
+            "technical bid should contain",
+        )) and not any(bad in low_r for bad in ("table of contents", "bill of material", "checklist for eligibility", "date of issuance of ifb")):
+            elig_records.append(r)
+
+    _IFB_NOISE_PREFIXES = (
+        "date of issuance",
+        "nit/bid document no",
+        "funding",
+        "name of the employer",
+        "publication",
+        "e-procurement portal",
+        "bidding procedure",
+        "brief scope of work",
+        "completion period",
+        "qualifying requirements (qr) the detailed",
+    )
 
     stop_all_elig = False
     for rec in elig_records:
         if stop_all_elig:
             break
-        is_chk = "checklist" in (getattr(rec, "original_section_name", "") or "").lower() or "checklist for eligibility" in rec.text.lower()
+        sec_node = structure_index.get_section_for_page(rec.page_number) if structure_index else None
+        sec_heading = sec_node.original_section_name if sec_node else None
+        is_chk = "checklist" in (sec_heading or getattr(rec, "original_section_name", "") or "").lower() or "checklist for eligibility" in rec.text.lower()
         if is_chk and conditions:
             continue
 
@@ -950,7 +1422,7 @@ def extract_eligibility_conditions(
                 i += 1
                 continue
 
-            # Stop on post-table administrative instructions (e.g. "b) Important terms & conditions for pre-qualification")
+            # Stop on post-table administrative instructions
             if any(end_cue in line_str.lower() for end_cue in (
                 "important terms & conditions for pre-qualification",
                 "important terms and conditions for pre-qualification",
@@ -964,7 +1436,7 @@ def extract_eligibility_conditions(
             crit: str = ""
             proof: str = "Documentary evidence as required by tender clause"
 
-            # 1. Match table row format e.g. | Sl.No | Pre-Qualification Criteria | Proof | or 1. | Criteria | Proof |
+            # 1. Pipe table row
             m_tbl = re.match(r"^(?:\|\s*)?(\d{1,2})\.?\s*\|\s*([^|]+)\|\s*([^|]+)", line_str)
             if m_tbl:
                 num = int(m_tbl.group(1))
@@ -973,10 +1445,12 @@ def extract_eligibility_conditions(
                 first_num_seen_on_page = True
                 i += 1
             else:
-                # 2. Match standalone serial number on its own line: "1." or "1" (common in PyMuPDF table text)
+                # 2. Standalone serial number ("1.") or inline ("1. ...") or lettered ("a) ...") or bullet ("- ...")
                 m_num_standalone = re.match(r"^(\d{1,2})\.\s*$", line_str)
-                # 3. Match numbered prose line e.g. "1. The bidder must be..."
                 m_num_inline = re.match(r"^\s*(\d{1,2})\.\s+([A-Za-z][^\n\r]+)", line_str)
+                m_letter_inline = re.match(r"^\s*([a-z])\)\s+([A-Za-z][^\n\r]+)", line_str)
+                m_bullet_inline = re.match(r"^\s*[-•●]\s+([A-Za-z][^\n\r]+)", line_str)
+
                 if m_num_standalone:
                     num = int(m_num_standalone.group(1))
                     first_num_seen_on_page = True
@@ -999,15 +1473,13 @@ def extract_eligibility_conditions(
                         clause_lines.append(next_l)
                         j += 1
                     crit = " ".join(clause_lines)
-                    proof = "Documentary evidence as required by tender clause"
                     i = j
                 elif m_num_inline:
                     num = int(m_num_inline.group(1))
                     first_num_seen_on_page = True
-                    rest = m_num_inline.group(2).strip()
-                    clause_lines = [rest]
+                    clause_lines = [m_num_inline.group(2).strip()]
                     j = i + 1
-                    while j < len(lines):
+                    while j < len(lines) and len(" ".join(clause_lines)) < 450:
                         next_l = lines[j].strip()
                         if not next_l:
                             j += 1
@@ -1015,6 +1487,7 @@ def extract_eligibility_conditions(
                         if (
                             re.match(r"^\d{1,2}\.\s*$", next_l)
                             or re.match(r"^\d{1,2}\.\s+[A-Za-z]", next_l)
+                            or re.match(r"^[a-z]\)\s+[A-Za-z]", next_l)
                             or "SECTION -" in next_l
                             or "TENDER NO" in next_l
                             or "Sl.No" in next_l
@@ -1024,7 +1497,38 @@ def extract_eligibility_conditions(
                         clause_lines.append(next_l)
                         j += 1
                     crit = " ".join(clause_lines)
-                    proof = "Documentary evidence as required by tender clause"
+                    i = j
+                elif m_letter_inline:
+                    num = ord(m_letter_inline.group(1).lower())
+                    first_num_seen_on_page = True
+                    clause_lines = [m_letter_inline.group(2).strip()]
+                    j = i + 1
+                    while j < len(lines) and len(" ".join(clause_lines)) < 420:
+                        next_l = lines[j].strip()
+                        if not next_l:
+                            j += 1
+                            continue
+                        if re.match(r"^[a-z]\)\s+[A-Za-z]", next_l) or re.match(r"^\d{1,2}\.\s+", next_l):
+                            break
+                        clause_lines.append(next_l)
+                        j += 1
+                    crit = " ".join(clause_lines)
+                    i = j
+                elif m_bullet_inline:
+                    num = len(conditions) + 1
+                    first_num_seen_on_page = True
+                    clause_lines = [m_bullet_inline.group(1).strip()]
+                    j = i + 1
+                    while j < len(lines) and len(" ".join(clause_lines)) < 380:
+                        next_l = lines[j].strip()
+                        if not next_l:
+                            j += 1
+                            continue
+                        if re.match(r"^[-•●]\s+", next_l) or re.match(r"^[A-Z][a-zA-Z\s]{3,40}:?$", next_l):
+                            break
+                        clause_lines.append(next_l)
+                        j += 1
+                    crit = " ".join(clause_lines)
                     i = j
                 else:
                     if not first_num_seen_on_page and conditions:
@@ -1043,10 +1547,9 @@ def extract_eligibility_conditions(
                             i += 1
                             continue
 
-                        # Cross-page continuation of previous page's last criterion
                         cont_lines = [line_str]
                         j = i + 1
-                        while j < len(lines):
+                        while j < len(lines) and len(" ".join(cont_lines)) < 300:
                             next_l = lines[j].strip()
                             if not next_l:
                                 j += 1
@@ -1066,10 +1569,9 @@ def extract_eligibility_conditions(
 
                         cont_text = " ".join(cont_lines)
                         last_c = conditions[-1]
-                        last_c.department_requirement = (last_c.department_requirement + " " + cont_text).strip()
-                        last_c.verbatim_evidence = (last_c.verbatim_evidence + " " + cont_text)[:400].strip()
-                        if last_c.category.startswith("Past Work Experience") or "experience" in last_c.category.lower():
-                            similar_experience = (similar_experience + " " + cont_text).strip()
+                        if len(last_c.department_requirement) < 400:
+                            last_c.department_requirement = (last_c.department_requirement + " " + cont_text).strip()[:500]
+                            last_c.verbatim_evidence = (last_c.verbatim_evidence + " " + cont_text)[:400].strip()
                         first_num_seen_on_page = True
                         i = j
                         continue
@@ -1079,13 +1581,45 @@ def extract_eligibility_conditions(
 
             if not crit or len(crit) < 8:
                 continue
+            crit_low = crit.lower()
+            if any(crit_low.startswith(pfx) for pfx in _IFB_NOISE_PREFIXES):
+                continue
+            if _is_submission_instruction_or_leadin(crit):
+                continue
 
-            clause_key = (num, crit[:30].lower())
+            clause_key = (num or 0, crit[:30].lower())
             if clause_key in seen_clause_keys:
                 continue
             seen_clause_keys.add(clause_key)
 
-            crit_low = crit.lower()
+            # Separate Startup / MSME exemptions from mandatory bidder criteria
+            if _is_exemption_context(crit, rec.page_number):
+                startup_exemptions.append({
+                    "description": crit[:300],
+                    "applicable_party": "Startup / MSE",
+                    "source_page": rec.page_number,
+                    "source_file": rec.filename,
+                    "verification_status": "VERIFIED",
+                })
+                conditions.append(
+                    EligibilityCondition(
+                        category="Startup / MSME Exemption",
+                        entity_role="Startup / MSE",
+                        department_requirement=crit[:400],
+                        clause_heading=f"Clause {num}" if num else "Exemption",
+                        section_heading=sec_heading,
+                        verbatim_evidence=crit[:350],
+                        is_mandatory=False,
+                        requirement_type="exemption",
+                        verification_status="VERIFIED",
+                        supporting_document_required="DPIIT Startup recognition / Udyam MSE registration certificate",
+                        disqualification_effect="Exemption / relaxation condition (not a universal bidder minimum)",
+                        source_page=rec.page_number,
+                        source_file=rec.filename,
+                        document_id=rec.document_id,
+                    )
+                )
+                continue
             cat_name = "Pre-Qualification Criterion"
             entity_role = "Main Bidder"
             if any(k in crit_low for k in ("company registered", "incorporat", "proprietor", "partnership", "legal entity")):
@@ -1094,7 +1628,7 @@ def extract_eligibility_conditions(
                 cat_name = "System Integrator (SI) Domain Experience"
             elif any(k in crit_low for k in ("operating for the last", "continuous business")):
                 cat_name = "Continuous Business Experience"
-            elif any(k in crit_low for k in ("branch office", "service centre", "service center", "local office", "chennai")):
+            elif any(k in crit_low for k in ("branch office", "service centre", "service center", "local office", "regional office", "local presence", "office in the state", "office in the city", "registered office in")):
                 cat_name = "Local Presence & Service Infrastructure"
             elif any(k in crit_low for k in ("profit", "net worth", "profit-making")):
                 cat_name = "Financial Standing & Net Worth (Profit-Making Condition)"
@@ -1102,24 +1636,28 @@ def extract_eligibility_conditions(
                 cat_name = "Statutory Registrations (GST & PAN)"
             elif any(k in crit_low for k in ("support service", "call booking", "escalation matrix")):
                 cat_name = "Customer Support & Escalation Matrix"
-            elif any(k in crit_low for k in ("similar nature", "similar work", "similar project", "similar equipment", "work order", "have executed", "single bodyworn", "two bodyworn", "1.00 crore", "75 lakhs")):
+            elif any(k in crit_low for k in ("similar nature", "similar work", "similar project", "similar equipment", "similar service", "work order", "completion certificate", "have executed", "successfully executed", "years of experience", "past performance", "project experience", "preceding three years", "preceding 3 years", "last 2 years", "last 3 years", "implemented in last")) or re.search(r"\b(?:single|two|three)\s+(?:similar\s+)?(?:work|project|order|contract|supply)\b", crit_low):
                 cat_name = "Past Work Experience (Value Thresholds)"
             elif "turnover" in crit_low:
                 cat_name = "Annual Turnover"
             elif "iso" in crit_low:
                 cat_name = "Quality Certification (ISO)"
-            elif any(k in crit_low for k in ("maf", "manufacturer authorization", "manufacturers authentication")):
+            elif any(k in crit_low for k in ("maf", "manufacturer authorization", "manufacturers authentication", "authorized dealer", "authorized distributor")):
                 cat_name = "OEM Authorization (MAF)"
                 entity_role = "OEM / Manufacturer"
                 oem_auth_mandatory = True
+                oem_auth_page = rec.page_number
+                oem_auth_note = crit[:220]
             elif "technical compliance" in crit_low:
                 cat_name = "Technical Compliance"
             elif "bid form" in crit_low:
                 cat_name = "Bid Submission Form"
             elif "nit declaration" in crit_low:
                 cat_name = "Acceptance of Tender Conditions (NIT)"
-            elif any(k in crit_low for k in ("blacklist", "ineligibility")):
+            elif any(k in crit_low for k in ("blacklist", "ineligibility", "debar")):
                 cat_name = "Non-Blacklisting Undertaking"
+                non_blacklisting_found = True
+                non_blacklisting_page = rec.page_number
             elif any(k in crit_low for k in ("bank comfort", "solvency")):
                 cat_name = "Financial Solvency / Bank Comfort"
             elif "consortium" in crit_low:
@@ -1129,10 +1667,16 @@ def extract_eligibility_conditions(
             elif any(k in crit_low for k in ("gfr", "land border", "144(xi)")):
                 cat_name = "GFR Rule 144(xi) Border Sharing Compliance"
 
-            # Bind Turnover
-            if cat_name == "Annual Turnover" and main_bidder_turnover == "NOT FOUND":
+            # Bind Turnover (guard against Startup "not exceeding" caps)
+            if cat_name == "Annual Turnover" and main_bidder_turnover == "NOT SPECIFIED" and not _is_exemption_context(crit, rec.page_number):
+                m_pct_to = re.search(r"turnover\s+must\s+be\s+(\d+%\s*of\s*(?:the\s*)?estimated\s*cost)", crit, re.I)
                 m_to = re.search(r"(?:₹|Rs\.?|INR)?\s*[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?)", crit, re.I)
-                val_to = f"Minimum {m_to.group(0).strip()}" if m_to else crit
+                if m_pct_to:
+                    val_to = f"Turnover must be {m_pct_to.group(1).strip()}"
+                elif m_to and "not exceeding" not in crit_low:
+                    val_to = f"Minimum {m_to.group(0).strip()}"
+                else:
+                    val_to = crit[:200]
                 main_bidder_turnover = val_to
                 avg_turnover = val_to
                 turnover_page = rec.page_number
@@ -1145,18 +1689,29 @@ def extract_eligibility_conditions(
                     "source_file": rec.filename,
                 })
 
-            # Bind Past Experience
+            # Bind Past Experience into ranked candidate pool (preferring primary clauses over explanatory notes)
             if cat_name.startswith("Past Work Experience"):
-                if similar_experience == "NOT FOUND":
-                    similar_experience = crit
-                    similar_work_page = rec.page_number
-                elif any(k in crit.lower() for k in ("crore", "lakh", "similar")):
-                    similar_experience = f"{similar_experience} OR {crit}"
+                concise_exp = crit[:300].strip()
+                if _is_subordinate_explanatory_note(concise_exp):
+                    experience_notes.append((rec.page_number, concise_exp))
+                else:
+                    sc = 6
+                    if re.search(r"\b(?:bidder|tenderer)\s+(?:shall|should|must)\s+have\b", concise_exp, re.I):
+                        sc += 4
+                    if re.search(r"(?:crore|lakh|%|years?)", concise_exp, re.I):
+                        sc += 3
+                    if any(chk in crit_low or chk in (rec.text or "").lower() for chk in ("details to be furnished", "checklist", "particulars")):
+                        sc -= 12
+                    experience_candidates.append((sc, rec.page_number, f"Clause {num}" if num else None, concise_exp, sec_heading))
 
             # Bind Consortium
-            if cat_name == "Consortium & Joint Venture Rules" and consortium_status == "NOT FOUND":
+            if cat_name == "Consortium & Joint Venture Rules" and consortium_status == "NOT SPECIFIED":
                 m_c_proof = re.search(r"(?:consortium is not allowed|not allowed|permitted)", f"{crit} {proof}", re.I)
-                consortium_status = f"Not Allowed ({m_c_proof.group(0).strip()})" if m_c_proof and "not" in m_c_proof.group(0).lower() else (m_c_proof.group(0).strip() if m_c_proof else crit)
+                consortium_status = f"Not Allowed ({m_c_proof.group(0).strip()})" if m_c_proof and "not" in m_c_proof.group(0).lower() else (m_c_proof.group(0).strip() if m_c_proof else crit[:160])
+
+            # Distinguish mandatory vs conditional
+            req_type = "conditional" if any(c_cue in crit_low for c_cue in ("if any", "if applicable", "wherever applicable", "in case of")) else "mandatory"
+            clause_note = _resolve_clause_note(crit)
 
             seen_categories.add(cat_name)
             conditions.append(
@@ -1165,8 +1720,12 @@ def extract_eligibility_conditions(
                     entity_role=entity_role,
                     department_requirement=crit,
                     clause_heading=f"Clause {num}" if not line_str.startswith("|") else f"Criterion {num}",
+                    section_heading=sec_heading,
                     verbatim_evidence=crit[:350],
-                    is_mandatory=True,
+                    is_mandatory=(req_type == "mandatory"),
+                    requirement_type=req_type,
+                    verification_status="VERIFIED",
+                    conditions_or_exceptions=clause_note,
                     supporting_document_required=proof[:250],
                     disqualification_effect="Disqualification in Pre-Qualification stage",
                     source_page=rec.page_number,
@@ -1177,10 +1736,31 @@ def extract_eligibility_conditions(
 
     has_structured_pq = len(conditions) >= 8
 
-    for rec in records:
+    for rec in substantive_records:
+        if rec.page_number in exemption_pages:
+            continue
         text = rec.text
         text_lower = text.lower()
         flat_text = _clean_text_span(text)
+        sec_node = structure_index.get_section_for_page(rec.page_number) if structure_index else None
+        sec_heading = sec_node.original_section_name if sec_node else None
+
+        # Collect Startup / MSME exemptions without polluting Main Bidder Turnover
+        if _is_exemption_context(flat_text, rec.page_number):
+            for m_ex in re.finditer(
+                r"([^.]*?(?:startup|start-up|dpiit|micro and small enterprise|mse|msme)[^.]*?(?:not exceeding|prior turnover|prior experience|relaxation|exempt)[^.]*\.)",
+                flat_text,
+                re.I,
+            ):
+                ex_txt = m_ex.group(1).strip()
+                if not any(ex_txt[:45].lower() in (e.get("description", "").lower()) for e in startup_exemptions):
+                    startup_exemptions.append({
+                        "description": ex_txt[:300],
+                        "applicable_party": "Startup / MSE",
+                        "source_page": rec.page_number,
+                        "source_file": rec.filename,
+                        "verification_status": "VERIFIED",
+                    })
 
         # 1. Cloud Service Provider (CSP) / Subcontractor Turnover (CCTV Page 50)
         if "csp" in text_lower and "turnover" in text_lower:
@@ -1217,9 +1797,9 @@ def extract_eligibility_conditions(
                         )
                     )
 
-        # 2. Main Bidder Turnover (NITK, CCTV, EESL, Tripura)
-        if main_bidder_turnover == "NOT FOUND" and "turnover" in text_lower:
-            # Check percentage of estimated cost (NITK style)
+        # 2. Main Bidder Turnover (never match Startup "not exceeding" exemption thresholds)
+        if main_bidder_turnover == "NOT SPECIFIED" and "turnover" in text_lower:
+            # Check percentage of estimated cost (e.g., "turnover must be 30% of the estimated cost")
             m_pct = re.search(r"turnover must be (\d+%\s*of\s*(?:the\s*)?estimated cost)", flat_text, re.I)
             if m_pct:
                 val = f"Turnover must be {m_pct.group(1).strip()}"
@@ -1230,7 +1810,7 @@ def extract_eligibility_conditions(
                 turnover_breakdown.append({
                     "entity": "Main Bidder",
                     "requirement": val,
-                    "turnover_type": "Minimum Annual Turnover (30% of estimated cost)",
+                    "turnover_type": "Minimum Annual Turnover (% of estimated cost)",
                     "source_page": rec.page_number,
                     "source_file": rec.filename,
                 })
@@ -1242,8 +1822,11 @@ def extract_eligibility_conditions(
                             entity_role="Main Bidder",
                             department_requirement=val,
                             clause_heading=_extract_clause_heading(text, m_pct.start()),
+                            section_heading=sec_heading,
                             verbatim_evidence=_extract_verbatim_evidence(text, m_pct.start(), m_pct.end()),
                             is_mandatory=True,
+                            requirement_type="mandatory",
+                            verification_status="VERIFIED",
                             supporting_document_required="CA-certified turnover statement and balance sheets",
                             disqualification_effect="Disqualification in Pre-Qualification / Technical stage",
                             source_page=rec.page_number,
@@ -1252,47 +1835,40 @@ def extract_eligibility_conditions(
                         )
                     )
 
-            # Check Category 1 / 2 tabular turnover (EESL style)
-            elif "category 1" in text_lower and "average annual turnover" in text_lower:
-                val = "Category 1: Rs. 1.50 Crore, Category 2: Rs. 3.00 Crore (Average Annual Turnover)"
-                main_bidder_turnover = val
-                avg_turnover = val
-                turnover_page = rec.page_number
-                fin_eligibility_page = rec.page_number
-                turnover_breakdown.append({
-                    "entity": "Main Bidder",
-                    "requirement": val,
-                    "turnover_type": "Average Annual Turnover (Category-wise)",
-                    "source_page": rec.page_number,
-                    "source_file": rec.filename,
-                })
-                if not has_structured_pq and "Turnover" not in seen_categories:
-                    seen_categories.add("Turnover")
-                    conditions.append(
-                        EligibilityCondition(
-                            category="Average Annual Turnover",
-                            entity_role="Main Bidder",
-                            department_requirement=val,
-                            clause_heading=_extract_clause_heading(text, text.lower().find("average annual turnover")),
-                            verbatim_evidence="Bidders should have an Average Annual Turnover (ATO) of at least: Category 1: Rs. 1.50 Crore, Category 2: Rs. 3.00 Crore",
-                            is_mandatory=True,
-                            supporting_document_required="Audited Financial Statements and CA Certificate with UDIN",
-                            disqualification_effect="Disqualification for the respective empanelment category",
-                            source_page=rec.page_number,
-                            source_file=rec.filename,
-                            document_id=rec.document_id,
-                        )
-                    )
-
-            # Check standard turnover statement e.g. "Annual Average Turnover ... not less than Rs.60.00 Crs"
-            elif "csp" not in text_lower:
-                m_to = re.search(
-                    r"(?:average annual turnover|annual average turnover|annual turnover)[^\n\r.:]*?(?:of|at least|not less than|minimum)?\s*(?:₹|Rs\.?|INR)?\s*([\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?))",
+            # Check tabular Category-wise turnover (both "Category 1: Rs. X" and structured PageRecord.tables)
+            elif re.search(r"\bcategory\s*1\b", text_lower) and "turnover" in text_lower:
+                cat_matches = re.findall(
+                    r"(Category\s*\d+\s*[:\-]?\s*(?:₹|Rs\.?|INR)\s*[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?))",
                     flat_text,
                     re.I,
                 )
-                if m_to:
-                    val = f"Minimum {m_to.group(0).strip()}"
+                m_cat_tbl = re.search(
+                    r"Category\s*1\s*\((Rs\.?\s*Crores?|Lakhs?)\)[\s|]+Category\s*2\s*\((?:Rs\.?\s*Crores?|Lakhs?)\).{0,80}?(?:Average\s*Annual\s*Turnover|ATO)[\s|]+([\d,.]+)[\s|]+([\d,.]+)",
+                    flat_text,
+                    re.I,
+                )
+                val = None
+                if cat_matches:
+                    val = "; ".join(m.strip() for m in cat_matches[:5]) + " (Average Annual Turnover)"
+                elif m_cat_tbl:
+                    unit = m_cat_tbl.group(1).strip()
+                    val = f"Category 1: {m_cat_tbl.group(2)} {unit}; Category 2: {m_cat_tbl.group(3)} {unit} (Average Annual Turnover)"
+                else:
+                    for tbl in getattr(rec, "tables", None) or []:
+                        hdr_str = " ".join(str(c or "") for c in (tbl.get("headers") or []))
+                        m_u = re.search(r"\((Rs\.?\s*Crores?|Lakhs?)\)", hdr_str, re.I)
+                        unit_t = m_u.group(1).strip() if m_u else "Rs. Crore"
+                        if "category 1" in hdr_str.lower() and "category 2" in hdr_str.lower():
+                            for rw in (tbl.get("rows") or []):
+                                rw_str = " ".join(str(c or "") for c in rw)
+                                if "turnover" in rw_str.lower() or "ato" in rw_str.lower():
+                                    nums = re.findall(r"\b\d+(?:\.\d+)?\b", rw_str)
+                                    if len(nums) >= 2:
+                                        val = f"Category 1: {nums[0]} {unit_t}; Category 2: {nums[1]} {unit_t} (Average Annual Turnover)"
+                                        break
+                        if val:
+                            break
+                if val:
                     main_bidder_turnover = val
                     avg_turnover = val
                     turnover_page = rec.page_number
@@ -1300,7 +1876,7 @@ def extract_eligibility_conditions(
                     turnover_breakdown.append({
                         "entity": "Main Bidder",
                         "requirement": val,
-                        "turnover_type": "Average Annual Turnover",
+                        "turnover_type": "Average Annual Turnover (Category-wise)",
                         "source_page": rec.page_number,
                         "source_file": rec.filename,
                     })
@@ -1311,16 +1887,80 @@ def extract_eligibility_conditions(
                                 category="Average Annual Turnover",
                                 entity_role="Main Bidder",
                                 department_requirement=val,
-                                clause_heading=_extract_clause_heading(text, m_to.start()),
-                                verbatim_evidence=_extract_verbatim_evidence(text, m_to.start(), m_to.end()),
+                                clause_heading=_extract_clause_heading(text, text.lower().find("turnover")),
+                                section_heading=sec_heading,
+                                verbatim_evidence=_extract_verbatim_evidence(text, text.lower().find("category"), text.lower().find("category") + 180),
                                 is_mandatory=True,
-                                supporting_document_required="Audited balance sheets / Form-8 turnover statement certified by auditor",
-                                disqualification_effect="Summary disqualification in Pre-Qualification stage",
+                                requirement_type="mandatory",
+                                verification_status="VERIFIED",
+                                supporting_document_required="Audited Financial Statements and CA Certificate with UDIN",
+                                disqualification_effect="Disqualification for the respective category",
                                 source_page=rec.page_number,
                                 source_file=rec.filename,
                                 document_id=rec.document_id,
                             )
                         )
+
+            # Check standard minimum turnover (explicitly reject "not exceeding" / Startup exemption sentences)
+            elif "csp" not in text_lower:
+                m_to = re.search(
+                    r"(?:average annual turnover|annual average turnover|annual turnover)[^\n\r.:]{0,60}?(?:of|at least|not less than|minimum|>=)\s*(?:₹|Rs\.?|INR)?\s*([\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?))",
+                    flat_text,
+                    re.I,
+                )
+                if not m_to:
+                    m_to = re.search(
+                        r"(?:(?:₹|Rs\.?|INR)\s*[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?)\s*(?:average\s+|annual\s+)?turnover|turnover[^\n\r.:]{0,40}?(?:₹|Rs\.?|INR)\s*[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?))",
+                        flat_text,
+                        re.I,
+                    )
+                if m_to:
+                    ctx_win = flat_text[max(0, m_to.start() - 80):min(len(flat_text), m_to.end() + 80)]
+                    if "not exceeding" in ctx_win.lower() or _is_exemption_context(ctx_win, rec.page_number):
+                        # Route to startup_exemptions instead of Main Bidder Turnover
+                        if not any(ctx_win[:40].lower() in (e.get("description", "").lower()) for e in startup_exemptions):
+                            startup_exemptions.append({
+                                "description": ctx_win.strip()[:300],
+                                "applicable_party": "Startup / MSE",
+                                "source_page": rec.page_number,
+                                "source_file": rec.filename,
+                                "verification_status": "VERIFIED",
+                            })
+                    else:
+                        val = m_to.group(0).strip()
+                        if not val.lower().startswith("minimum"):
+                            val = f"Minimum {val}"
+                        main_bidder_turnover = val
+                        avg_turnover = val
+                        turnover_page = rec.page_number
+                        fin_eligibility_page = rec.page_number
+                        turnover_breakdown.append({
+                            "entity": "Main Bidder",
+                            "requirement": val,
+                            "turnover_type": "Average Annual Turnover",
+                            "source_page": rec.page_number,
+                            "source_file": rec.filename,
+                        })
+                        if not has_structured_pq and "Turnover" not in seen_categories:
+                            seen_categories.add("Turnover")
+                            conditions.append(
+                                EligibilityCondition(
+                                    category="Average Annual Turnover",
+                                    entity_role="Main Bidder",
+                                    department_requirement=val,
+                                    clause_heading=_extract_clause_heading(text, m_to.start()),
+                                    section_heading=sec_heading,
+                                    verbatim_evidence=_extract_verbatim_evidence(text, m_to.start(), m_to.end()),
+                                    is_mandatory=True,
+                                    requirement_type="mandatory",
+                                    verification_status="VERIFIED",
+                                    supporting_document_required="Audited balance sheets / turnover statement certified by auditor",
+                                    disqualification_effect="Summary disqualification in Pre-Qualification stage",
+                                    source_page=rec.page_number,
+                                    source_file=rec.filename,
+                                    document_id=rec.document_id,
+                                )
+                            )
 
         # 3. Continuous Business Experience
         if not has_structured_pq and "Business Experience" not in seen_categories and any(k in text_lower for k in ["business", "incorporat"]):
@@ -1345,96 +1985,76 @@ def extract_eligibility_conditions(
                         source_page=rec.page_number,
                         source_file=rec.filename,
                         document_id=rec.document_id,
+
                     )
                 )
 
-        # 4. Work Experience / Similar Project Criteria (supporting disjunctive AND/OR project value combinations)
-        if similar_experience == "NOT FOUND" and any(k in text_lower for k in ["experience", "work order", "similar project", "similar work", "similar equipment", "similar nature"]):
-            # Check 3-tier / multi-tier disjunctive OR clauses (universal CVC or state government patterns)
-            tier_matches = re.findall(
-                r"(?:(?:The bidder shall have executed|executed|completed|satisfactorily completed)\s*[“\"]?(?:Similar Nature|similar work|similar project)?[”\"]?\s*(?:of\s*)?(?:single order|one similar work|two orders|two similar works|three orders|three similar works|\d+\s*(?:similar\s*)?orders?|\d+\s*(?:similar\s*)?works?)[^\n\r.:;]*?(?:amount not less than|costing not less than|value not less than|not less than|costing at least|worth at least)\s*(?:Rs\.?|₹|INR)?\s*[\d,.]+\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?|%)[^\n\r]*?(?:in last\s*[\d\w\s\(\)\-]+years?|during the last\s*[\d\w\s\(\)\-]+years?)?[^\n\r]*?(?:in\s*Government Department/PSU/Autonomous Body|in Central/State Government)?|(?:Three|Two|One|\d+)\s*similar completed works?\s*(?:each\s*)?(?:costing not less than|costing at least|value not less than)\s*(?:Rs\.?|₹)?\s*[\d,.]+\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?|%)[^\n\r]*)",
-                text,
+        # 4. Work Experience / Similar Project Criteria (Ranked Primary Clause vs Subordinate Explanatory Notes)
+        if any(k in text_lower for k in ["experience", "work order", "similar project", "similar work", "similar equipment", "similar nature", "preceding three years", "preceding 3 years", "last 2 years", "last 3 years"]):
+            # 4a. Multi-column Work-Order Tier Table (e.g. Single Work Order 4.00/8.00, Two Work Orders 2.50/5.00, Three Work Orders 2.00/4.00)
+            m_wo_hdr = re.search(
+                r"(?:bidder|tenderer)\s+(?:should|shall|must)\s+have\s+(?:successfully\s+)?(?:executed|completed)[^\n\r]{0,220}?(?:last|preceding)\s+\d+\s+years[^\n\r]{0,160}",
+                flat_text,
                 re.I,
             )
-            if tier_matches and len(tier_matches) >= 2:
-                similar_experience = " OR\n".join([_clean_text_span(m) for m in tier_matches])
-                similar_work_page = rec.page_number
-                if not has_structured_pq and "Experience" not in seen_categories:
-                    seen_categories.add("Experience")
-                    conditions.append(
-                        EligibilityCondition(
-                            category="Past Work Experience (Multi-Tier Alternatives)",
-                            entity_role="Main Bidder",
-                            department_requirement=similar_experience,
-                            clause_heading=_extract_clause_heading(text, text.lower().find("similar nature")),
-                            verbatim_evidence=similar_experience[:350],
-                            is_mandatory=True,
-                            supporting_document_required="Reference order copies with completion certificates from Government Department/PSU/Autonomous Body",
-                            disqualification_effect="Disqualification in Pre-Qualification / Technical evaluation stage",
-                            source_page=rec.page_number,
-                            source_file=rec.filename,
-                            document_id=rec.document_id,
-                        )
-                    )
+            m_wo_tbl = re.search(
+                r"Single\s+Work\s+Order\s+(?:valued\s+not\s+less\s+than|each\s+valued\s+not\s+less\s+than)?\s*([\d,.]+)\s+([\d,.]+).*?Two\s+Work\s+Orders\s+(?:each\s+valued\s+not\s+less\s+than)?\s*([\d,.]+)\s+([\d,.]+).*?Three\s+Work\s+Orders\s+(?:each\s+valued\s+not\s+less\s+than)?\s*([\d,.]+)\s+([\d,.]+)",
+                flat_text,
+                re.I,
+            )
+            if m_wo_hdr and m_wo_tbl:
+                unit_hint = "Rs. Crore" if "crore" in flat_text.lower() else ("Rs. Lakh" if "lakh" in flat_text.lower() else "")
+                summary_tbl = (
+                    f"{m_wo_hdr.group(0).strip()} "
+                    f"Single Work Order >= {m_wo_tbl.group(1)} / {m_wo_tbl.group(2)} {unit_hint}; "
+                    f"Two Work Orders >= {m_wo_tbl.group(3)} / {m_wo_tbl.group(4)} {unit_hint}; "
+                    f"Three Work Orders >= {m_wo_tbl.group(5)} / {m_wo_tbl.group(6)} {unit_hint}."
+                ).strip()
+                cl_h = _extract_clause_heading(text, m_wo_hdr.start())
+                experience_candidates.append((15, rec.page_number, cl_h, summary_tbl[:360], sec_heading))
             else:
-                # Check disjunctive multi-project value thresholds e.g. "1 project of Rs.1.00 Crore OR 2 projects of Rs.75 lakhs"
-                m_disj = re.search(
-                    r"((?:one|two|three|\d+)\s*(?:similar)?\s*(?:equipment|project|work)[^\n\r.:;]*?(?:value|worth|orders?)[^\n\r.:;]*?(?:₹|Rs\.?|INR)?\s*[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?)[^\n\r]*?(?:\(or\)|or)[^\n\r]*?(?:one|two|three|\d+)[^\n\r.:;]*?(?:value|worth|orders?)[^\n\r.:;]*?(?:₹|Rs\.?|INR)?\s*[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?)|(?:similar\s*(?:work|project|equipment))[^\n\r.:;]*?(?:value|cost)[^\n\r.:;]*?(?:₹|Rs\.?|INR)?\s*[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?))",
-                    flat_text,
+                # 4b. Standard 3-tier disjunctive OR clauses
+                tier_matches = re.findall(
+                    r"(?:(?:The bidder shall have executed|executed|completed|satisfactorily completed)\s*[“\"]?(?:Similar Nature|similar work|similar project)?[”\"]?\s*(?:of\s*)?(?:single order|one similar work|two orders|two similar works|three orders|three similar works|\d+\s*(?:similar\s*)?orders?|\d+\s*(?:similar\s*)?works?)[^\n\r.:;]*?(?:amount not less than|costing not less than|value not less than|not less than|costing at least|worth at least)\s*(?:Rs\.?|₹|INR)?\s*[\d,.]+\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?|%)[^\n\r]*?(?:in last\s*[\d\w\s\(\)\-]+years?|during the last\s*[\d\w\s\(\)\-]+years?)?[^\n\r]*?(?:in\s*Government Department/PSU/Autonomous Body|in Central/State Government)?|(?:Three|Two|One|\d+)\s*similar completed works?\s*(?:each\s*)?(?:costing not less than|costing at least|value not less than)\s*(?:Rs\.?|₹)?\s*[\d,.]+\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?|%)[^\n\r]*)",
+                    text,
                     re.I,
                 )
-                if m_disj:
-                    similar_experience = m_disj.group(1).strip()
-                    similar_work_page = rec.page_number
-                    if not has_structured_pq and "Experience" not in seen_categories:
-                        seen_categories.add("Experience")
-                        conditions.append(
-                            EligibilityCondition(
-                                category="Past Work Experience (Value Thresholds)",
-                                entity_role="Main Bidder",
-                                department_requirement=similar_experience,
-                                clause_heading=_extract_clause_heading(text, m_disj.start()),
-                                verbatim_evidence=_extract_verbatim_evidence(text, m_disj.start(), m_disj.end()),
-                                is_mandatory=True,
-                                supporting_document_required="Client Completion Certificates / Work Orders substantiating value thresholds",
-                                disqualification_effect="Disqualification in technical evaluation",
-                                source_page=rec.page_number,
-                                source_file=rec.filename,
-                                document_id=rec.document_id,
-                            )
-                        )
+                if tier_matches and len(tier_matches) >= 2:
+                    cand_txt = " OR\n".join([_clean_text_span(m)[:220] for m in tier_matches[:3]])
+                    cl_h = _extract_clause_heading(text, max(0, text.lower().find("similar")))
+                    experience_candidates.append((13, rec.page_number, cl_h, cand_txt, sec_heading))
                 else:
-                    m_exp = re.search(
-                        r"(?:(?:executed|completed)\s+(?:one or more|at least \d+|\d+)\s+work orders?.*?(?:Rs\.?|INR|₹)\s*[\d,]+(?:\.\d+)?\s*(?:crores?|crs?|lakhs?|lacs?)[^.\n\r]*(?:\.\d+)?(?:\s*or above|\s*during [^.]+)?|minimum of \d+\s*(?:\([^\)]+\)\s*)?years of continuous business experience|executed one or more work orders.*?Rs\.?\s*[\d,]+(?:\.\d+)?\s*(?:crores?|crs?)|completed at least \d+\s*similar works?|experience of minimum \d+\s*years)(?:[^\n\r.]|\.(?=\d))*",
+                    m_disj = re.search(
+                        r"((?:one|two|three|\d+)\s*(?:similar)?\s*(?:equipment|project|work)[^\n\r.:;]*?(?:value|worth|orders?)[^\n\r.:;]*?(?:₹|Rs\.?|INR)?\s*[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?)[^\n\r]*?(?:\(or\)|or)[^\n\r]*?(?:one|two|three|\d+)[^\n\r.:;]*?(?:value|worth|orders?)[^\n\r.:;]*?(?:₹|Rs\.?|INR)?\s*[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?)|(?:similar\s*(?:work|project|equipment))[^\n\r.:;]*?(?:value|cost)[^\n\r.:;]*?(?:₹|Rs\.?|INR)?\s*[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?))",
                         flat_text,
                         re.I,
                     )
-                    if m_exp:
-                        similar_experience = m_exp.group(0).strip()
-                        similar_work_page = rec.page_number
-                        if not has_structured_pq and "Experience" not in seen_categories:
-                            seen_categories.add("Experience")
-                            conditions.append(
-                                EligibilityCondition(
-                                    category="Past Work Experience",
-                                    entity_role="Main Bidder",
-                                    department_requirement=similar_experience,
-                                    clause_heading=_extract_clause_heading(text, m_exp.start()),
-                                    verbatim_evidence=_extract_verbatim_evidence(text, m_exp.start(), m_exp.end()),
-                                    is_mandatory=True,
-                                    supporting_document_required="Client Completion Certificates and Work Orders",
-                                    disqualification_effect="Rejection in technical evaluation",
-                                    source_page=rec.page_number,
-                                    source_file=rec.filename,
-                                    document_id=rec.document_id,
-                                )
-                            )
+                    if m_disj:
+                        cand_txt = m_disj.group(1).strip()[:320]
+                        if _is_subordinate_explanatory_note(cand_txt):
+                            experience_notes.append((rec.page_number, cand_txt))
+                        else:
+                            sc = 9 + (3 if re.search(r"\b(?:bidder|tenderer)\s+(?:shall|should|must)\b", cand_txt, re.I) else 0)
+                            experience_candidates.append((sc, rec.page_number, _extract_clause_heading(text, m_disj.start()), cand_txt, sec_heading))
+                    else:
+                        m_exp = re.search(
+                            r"(?:(?:executed|completed)\s+(?:one or more|at least \d+|\d+)\s+work orders?.*?(?:Rs\.?|INR|₹)\s*[\d,]+(?:\.\d+)?\s*(?:crores?|crs?|lakhs?|lacs?)[^.\n\r]*(?:\.\d+)?(?:\s*or above|\s*during [^.]+)?|minimum of \d+\s*(?:\([^\)]+\)\s*)?years of continuous business experience|minimum\s+\d+\s+years?\s+[^\n\r.;]{2,60}?\bexperience\b|executed one or more work orders.*?Rs\.?\s*[\d,]+(?:\.\d+)?\s*(?:crores?|crs?)|completed at least \d+\s*similar works?|experience of minimum \d+\s*years|similar\s+(?:items|works?)[^\n\r.;]{0,120}(?:preceding|last)\s+(?:three|two|\d+)\s+years|implemented\s+in\s+last\s+\d+\s+years?)(?:[^\n\r.]|\.(?=\d))*?(?=\s+and\s+(?:Rs\.?|INR|₹|turnover)|[.;\n\r]|$)",
+                            flat_text,
+                            re.I,
+                        )
+                        if m_exp:
+                            cand_txt = m_exp.group(0).strip()[:320]
+                            if _is_subordinate_explanatory_note(cand_txt):
+                                experience_notes.append((rec.page_number, cand_txt))
+                            else:
+                                sc = 8 + (3 if re.search(r"(?:crore|lakh|years?)", cand_txt, re.I) else 0)
+                                experience_candidates.append((sc, rec.page_number, _extract_clause_heading(text, m_exp.start()), cand_txt, sec_heading))
 
         # 4. Consortium / Joint Venture Rules
-        if consortium_status == "NOT FOUND" and ("consortium" in text_lower or "joint venture" in text_lower):
-            m_jv = re.search(r"(?:no\s+(?:consortium|joint\s+venture)[^\n\r.]*|neither\s+(?:consortium|joint\s+venture)[^\n\r.]*|(?:consortium|joint\s+venture)\s+(?:is\s+)?not\s+(?:allowed|permitted)[^\n\r.]*|consortium\s+(?:is\s+)?permitted)", flat_text, re.I)
+        if consortium_status == "NOT SPECIFIED" and ("consortium" in text_lower or "joint venture" in text_lower):
+            m_jv = re.search(r"(?:no\s+(?:consortium|joint\s+venture)[^\n\r.]*|neither\s+(?:consortium|joint\s+venture)[^\n\r.]*|(?:consortium|joint\s+venture)\s+(?:is\s+)?not\s+(?:allowed|permitted)[^\n\r.]*|consortium\s+(?:is\s+)?(?:allowed|permitted)[^\n\r.]*)", flat_text, re.I)
             if m_jv:
-                raw_jv = m_jv.group(0).strip()
+                raw_jv = m_jv.group(0).strip()[:180]
                 consortium_status = f"Not Allowed ({raw_jv})" if any(w in raw_jv.lower() for w in ("not", "no", "neither")) else raw_jv
                 if not has_structured_pq and "Consortium" not in seen_categories:
                     seen_categories.add("Consortium")
@@ -1444,10 +2064,13 @@ def extract_eligibility_conditions(
                             entity_role="Main Bidder",
                             department_requirement=consortium_status,
                             clause_heading="Consortium / Joint Venture Rules",
+                            section_heading=sec_heading,
                             verbatim_evidence=_extract_verbatim_evidence(text, m_jv.start(), m_jv.end()),
                             is_mandatory=True,
-                            supporting_document_required="Self-declaration for participating as sole bidder",
-                            disqualification_effect="Rejection of consortium bids",
+                            requirement_type="mandatory",
+                            verification_status="VERIFIED",
+                            supporting_document_required="Consortium agreement or sole-bidder declaration as applicable",
+                            disqualification_effect="Rejection of non-compliant consortium bids",
                             source_page=rec.page_number,
                             source_file=rec.filename,
                             document_id=rec.document_id,
@@ -1468,27 +2091,103 @@ def extract_eligibility_conditions(
                     "source_file": rec.filename,
                 })
 
-        # 5. OEM Mandate & MAF
-        if not has_structured_pq and ("oem authorization" in text_lower or "manufacturer authorization" in text_lower or "maf" in text_lower or "warranty...should be from the oem" in text_lower):
-            oem_auth_mandatory = True
-            if "OEM Authorization" not in seen_categories:
-                seen_categories.add("OEM Authorization")
-                m_maf_pos = text_lower.find("authorization") if "authorization" in text_lower else text_lower.find("oem")
-                conditions.append(
-                    EligibilityCondition(
-                        category="OEM Authorization (MAF)",
-                        entity_role="OEM / Manufacturer",
-                        department_requirement="Mandatory Manufacturer Authorization Form (MAF) confirming genuine supply and direct warranty support",
-                        clause_heading=_extract_clause_heading(text, max(0, m_maf_pos)),
-                        verbatim_evidence="Manufacturer Authorization Form (MAF) signed by OEM authorized signatory with warranty backing",
-                        is_mandatory=True,
-                        supporting_document_required="MAF on OEM letterhead specifically referencing this tender",
-                        disqualification_effect="Rejection of technical bid",
-                        source_page=rec.page_number,
-                        source_file=rec.filename,
-                        document_id=rec.document_id,
+        # 5. OEM Mandate & MAF (Mandatory vs Conditional vs Optional)
+        has_oem_cue = (
+            "oem authorization" in text_lower
+            or "manufacturer authorization" in text_lower
+            or "manufacturers authorization" in text_lower
+            or re.search(r"\bmaf\b", text_lower)
+            or re.search(r"(?:authorized\s+channel\s+partners?|authorized\s+dealers?|authorized\s+distributors?)[^\n\r.]{0,140}(?:authoriz|principal|oem|certificate)", flat_text, re.I)
+        )
+        if has_oem_cue and oem_auth_status == "NOT SPECIFIED":
+            m_cond_oem = re.search(
+                r"([^.\n\r]*(?:prefers\s+to\s+deal\s+with\s+manufacturers|may\s+also\s+consider[^.\n\r]*authorized\s+(?:channel\s+partners?|dealers?|distributors?)|authorized\s+(?:channel\s+partners?|dealers?|distributors?)\s+(?:may\s+participate|if\s+authorized)|if\s+(?:the\s+)?bidder\s+is\s+not\s+(?:an?\s+)?oem|in\s+case\s+of\s+authorized\s+(?:channel\s+partner|dealer|distributor)|provided\s+(?:the\s+)?principal\s+authorizes|provided\s+they\s+submit[^.\n\r]*oem\s+authorization)[^.\n\r]*\.?)",
+                flat_text,
+                re.I,
+            )
+            if m_cond_oem:
+                ev_snip = m_cond_oem.group(1).strip()[:320]
+                oem_auth_status = "conditional"
+                oem_auth_mandatory = False
+                oem_auth_page = rec.page_number
+                oem_auth_note = ev_snip
+                cl_h = _extract_clause_heading(text, max(0, text_lower.find("authorized")))
+                if "OEM Authorization" not in seen_categories:
+                    seen_categories.add("OEM Authorization")
+                    conditions.append(
+                        EligibilityCondition(
+                            category="OEM Authorization (Conditional)",
+                            entity_role="Authorized Channel Partner / Dealer",
+                            department_requirement=ev_snip,
+                            clause_heading=cl_h,
+                            section_heading=sec_heading,
+                            verbatim_evidence=ev_snip,
+                            is_mandatory=False,
+                            requirement_type="conditional",
+                            verification_status="VERIFIED",
+                            conditions_or_exceptions="Required when bidding through an authorized channel partner/dealer; principal manufacturer authorization must be provided.",
+                            supporting_document_required="Principal manufacturer authorization letter when bidding via channel partner",
+                            disqualification_effect="Non-consideration of channel partner offer without principal authorization",
+                            source_page=rec.page_number,
+                            source_file=rec.filename,
+                            document_id=rec.document_id,
+                        )
                     )
-                )
+            elif not has_structured_pq and any(k in text_lower for k in ("oem authorization", "manufacturer authorization", "manufacturers authorization", "maf")):
+                is_opt = bool(re.search(r"(?:optional|desirable|if available)", flat_text, re.I))
+                oem_auth_status = "optional" if is_opt else "mandatory"
+                oem_auth_mandatory = (oem_auth_status == "mandatory")
+                oem_auth_page = oem_auth_page or rec.page_number
+                if "OEM Authorization" not in seen_categories:
+                    seen_categories.add("OEM Authorization")
+                    m_maf_pos = text_lower.find("authorization") if "authorization" in text_lower else text_lower.find("maf")
+                    ev_snip = _extract_verbatim_evidence(text, max(0, m_maf_pos - 40), min(len(text), m_maf_pos + 180))
+                    oem_auth_note = ev_snip
+                    conditions.append(
+                        EligibilityCondition(
+                            category="OEM Authorization (MAF)",
+                            entity_role="OEM / Manufacturer",
+                            department_requirement="Manufacturer Authorization Form (MAF) / OEM authorization required",
+                            clause_heading=_extract_clause_heading(text, max(0, m_maf_pos)),
+                            section_heading=sec_heading,
+                            verbatim_evidence=ev_snip,
+                            is_mandatory=oem_auth_mandatory,
+                            requirement_type=oem_auth_status,
+                            verification_status="VERIFIED",
+                            supporting_document_required="MAF / OEM authorization letter",
+                            disqualification_effect="Rejection of technical bid" if oem_auth_mandatory else "Advisory / optional",
+                            source_page=rec.page_number,
+                            source_file=rec.filename,
+                            document_id=rec.document_id,
+                        )
+                    )
+
+        # 5b. Non-Blacklisting / Debarment Declaration
+        if not non_blacklisting_found and any(k in text_lower for k in ("non-blacklisting", "not blacklisted", "blacklist", "debarment")):
+            m_bl = re.search(r"([^.\n\r]*(?:blacklist|debar)[^.\n\r]*)", flat_text, re.I)
+            if m_bl:
+                non_blacklisting_found = True
+                non_blacklisting_page = rec.page_number
+                if "Non-Blacklisting" not in seen_categories:
+                    seen_categories.add("Non-Blacklisting")
+                    conditions.append(
+                        EligibilityCondition(
+                            category="Non-Blacklisting Undertaking",
+                            entity_role="Main Bidder",
+                            department_requirement=m_bl.group(1).strip()[:280],
+                            clause_heading=_extract_clause_heading(text, m_bl.start()),
+                            section_heading=sec_heading,
+                            verbatim_evidence=m_bl.group(1).strip()[:300],
+                            is_mandatory=True,
+                            requirement_type="mandatory",
+                            verification_status="VERIFIED",
+                            supporting_document_required="Self-declaration / Affidavit of non-blacklisting",
+                            disqualification_effect="Disqualification",
+                            source_page=rec.page_number,
+                            source_file=rec.filename,
+                            document_id=rec.document_id,
+                        )
+                    )
 
         # 6. Statutory: GST and PAN
         if not has_structured_pq and ("gst" in text_lower or "pan" in text_lower) and "Statutory" not in seen_categories:
@@ -1497,10 +2196,13 @@ def extract_eligibility_conditions(
                 EligibilityCondition(
                     category="Statutory Compliance",
                     entity_role="Main Bidder",
-                    department_requirement="Valid GSTIN and PAN registration",
+                    department_requirement="Valid GST and PAN registration",
                     clause_heading="Statutory Registration",
-                    verbatim_evidence="Copy of GST Registration and PAN Card required",
+                    section_heading=sec_heading,
+                    verbatim_evidence=_extract_verbatim_evidence(text, max(0, text_lower.find("gst") if "gst" in text_lower else text_lower.find("pan")), min(len(text), (text_lower.find("gst") if "gst" in text_lower else text_lower.find("pan")) + 160)),
                     is_mandatory=True,
+                    requirement_type="mandatory",
+                    verification_status="VERIFIED",
                     supporting_document_required="GST Registration Certificate & PAN Card copy",
                     disqualification_effect="Disqualification in Pre-Qualification stage",
                     source_page=rec.page_number,
@@ -1509,83 +2211,232 @@ def extract_eligibility_conditions(
                 )
             )
 
-    required_certs = ["GST Registration Certificate", "Permanent Account Number (PAN) Card"]
+    # Resolve best primary similar-work experience candidate (never prefer subordinate explanatory notes or checklist rows)
+    if experience_candidates:
+        experience_candidates.sort(key=lambda x: x[0], reverse=True)
+        _, best_exp_page, best_exp_clause, best_exp_text, best_exp_sec = experience_candidates[0]
+        similar_experience = best_exp_text
+        similar_work_page = best_exp_page
+        similar_work_clause = best_exp_clause
+        notes_joined = " | ".join(f"(p.{np}) {nt[:160]}" for np, nt in experience_notes[:2]) if experience_notes else None
+        # Detect conflicting numeric thresholds across distinct primary experience clauses
+        def _exp_sig(txt_e: str) -> set[str]:
+            return {m.lower() for m in re.findall(r"\b\d+(?:\.\d+)?\s*(?:years?|crores?|lakhs?|%)\b", txt_e or "", re.I)}
+        best_sig = _exp_sig(best_exp_text)
+        conflict_cands = [
+            c for c in experience_candidates[1:]
+            if c[0] >= 8 and c[1] != best_exp_page and best_sig and _exp_sig(c[3]) and _exp_sig(c[3]) != best_sig
+        ]
+        exp_status = "CONFLICTING" if conflict_cands else "VERIFIED"
+        if not any(c.category.startswith("Past Work Experience") for c in conditions):
+            conditions.append(
+                EligibilityCondition(
+                    category="Past Work Experience",
+                    entity_role="Main Bidder",
+                    department_requirement=similar_experience,
+                    clause_heading=similar_work_clause or f"Clause (Page {similar_work_page})",
+                    section_heading=best_exp_sec,
+                    verbatim_evidence=similar_experience[:350],
+                    is_mandatory=True,
+                    requirement_type="mandatory",
+                    verification_status=exp_status,
+                    conditions_or_exceptions=notes_joined,
+                    supporting_document_required="Client Completion Certificates and Work Orders",
+                    disqualification_effect="Rejection in technical evaluation",
+                    source_page=similar_work_page,
+                    source_file=page_by_num[similar_work_page].filename if similar_work_page in page_by_num else default_file,
+                    document_id=default_doc_id,
+                )
+            )
+            for _, c_pg, c_cl, c_txt, c_sec in conflict_cands[:1]:
+                conditions.append(
+                    EligibilityCondition(
+                        category="Past Work Experience (Conflicting Clause)",
+                        entity_role="Main Bidder",
+                        department_requirement=c_txt,
+                        clause_heading=c_cl or f"Clause (Page {c_pg})",
+                        section_heading=c_sec,
+                        verbatim_evidence=c_txt[:350],
+                        is_mandatory=True,
+                        requirement_type="mandatory",
+                        verification_status="CONFLICTING",
+                        supporting_document_required="Client Completion Certificates and Work Orders",
+                        disqualification_effect="Requires Pre-Bid Clarification",
+                        source_page=c_pg,
+                        source_file=page_by_num[c_pg].filename if c_pg in page_by_num else default_file,
+                        document_id=default_doc_id,
+                    )
+                )
+    elif experience_notes:
+        similar_work_page, similar_experience = experience_notes[0]
+
+    if oem_auth_mandatory and oem_auth_status == "NOT SPECIFIED":
+        oem_auth_status = "mandatory"
+
+    # Also capture any Startup/MSE exemption pages missed in substantive scan
+    for ep in sorted(exemption_pages):
+        ep_rec = page_by_num.get(ep)
+        if ep_rec and not any(e.get("source_page") == ep for e in startup_exemptions):
+            flat_ep = _clean_text_span(ep_rec.text)
+            m_ex = re.search(r"([^.]*?(?:startup|dpiit|mse|msme)[^.]*\.)", flat_ep, re.I)
+            if m_ex:
+                startup_exemptions.append({
+                    "description": m_ex.group(1).strip()[:300],
+                    "applicable_party": "Startup / MSE",
+                    "source_page": ep,
+                    "source_file": ep_rec.filename,
+                    "verification_status": "VERIFIED",
+                })
+
+    # Optional Gemma 4 E2B Structured Validation / Gap-Filling over Section-Scoped RAG Evidence
+    if use_llm:
+        try:
+            from backend.app.services.llm.answer_model_service import answer_model_service
+            from .intelligence_prompts import ELIGIBILITY_STRUCTURED_EXTRACTION_PROMPT
+
+            ev_blocks: List[str] = []
+            if doc_hash:
+                try:
+                    from backend.app.services.rag.hybrid_retriever import hybrid_retriever
+                    hits = hybrid_retriever.search(
+                        doc_hash=doc_hash,
+                        query="bidder eligibility qualifying requirements annual turnover similar work experience OEM MAF non-blacklisting consortium startup exemption",
+                        top_k=6,
+                        section_types=[
+                            "ELIGIBILITY_AND_QUALIFICATION",
+                            "FINANCIAL_ELIGIBILITY",
+                            "TECHNICAL_ELIGIBILITY",
+                            "PRE_QUALIFICATION_CRITERIA",
+                            "STARTUP_AND_MSE_EXEMPTIONS",
+                            "CONTRACTUAL_AND_LEGAL_TERMS",
+                        ],
+                        exclude_non_substantive=True,
+                    )
+                    for h in hits:
+                        ev_blocks.append(f"[Page {h.page_number} | {h.section_heading or 'Section'}]\n{h.raw_content[:700]}")
+                except Exception:
+                    ev_blocks = []
+
+            if not ev_blocks:
+                for er in elig_records[:4]:
+                    ev_blocks.append(f"[Page {er.page_number}]\n{er.text[:850]}")
+
+            if ev_blocks:
+                ev_text = "\n\n".join(ev_blocks)[:3400]
+                prompt = ELIGIBILITY_STRUCTURED_EXTRACTION_PROMPT.format(evidence_text=ev_text)
+                raw_resp = answer_model_service.generate_response(prompt=prompt, max_tokens=512, temperature=0.1)
+                m_json = re.search(r"\{.*\}", str(raw_resp), re.S)
+                if m_json:
+                    parsed = json.loads(m_json.group(0))
+                    # Grounded gap-fill only: verify quote/value exists on cited page
+                    to_obj = parsed.get("annual_turnover") or {}
+                    if main_bidder_turnover == "NOT SPECIFIED" and to_obj.get("status") == "VERIFIED" and to_obj.get("value"):
+                        sp = int(to_obj.get("source_page") or 0)
+                        q = str(to_obj.get("quote") or "")
+                        if sp in page_by_num and "not exceeding" not in q.lower() and (not q or q[:20].lower() in page_by_num[sp].text.lower()):
+                            main_bidder_turnover = str(to_obj["value"])
+                            avg_turnover = main_bidder_turnover
+                            turnover_page = sp
+                    exp_obj = parsed.get("similar_work_experience") or {}
+                    if similar_experience == "NOT SPECIFIED" and exp_obj.get("status") == "VERIFIED" and exp_obj.get("value"):
+                        sp = int(exp_obj.get("source_page") or 0)
+                        q = str(exp_obj.get("quote") or "")
+                        if sp in page_by_num and (not q or q[:20].lower() in page_by_num[sp].text.lower()):
+                            similar_experience = str(exp_obj["value"])[:320]
+                            similar_work_page = sp
+        except Exception as llm_err:
+            logger.debug(f"[ELIGIBILITY] Optional Gemma enrichment skipped: {llm_err}")
+
+    required_certs: List[str] = []
+    full_low = " ".join((r.text or "").lower() for r in substantive_records)
+    if any(k in full_low for k in ("gst", "gstin", "sales tax")):
+        required_certs.append("GST / Sales Tax Registration Certificate")
+    if any(k in full_low for k in ("pan card", "income-tax", "income tax", "pan registration", "pan no")):
+        required_certs.append("Income Tax / PAN Registration")
     if oem_auth_mandatory:
         required_certs.append("OEM Manufacturer Authorization Form (MAF)")
-    if any("iso" in r.text.lower() for r in records):
-        required_certs.append("ISO 9001:2015 / Relevant Quality Certifications")
+    if re.search(r"\biso\s*9001\b", full_low):
+        required_certs.append("ISO 9001 Certification")
+    if re.search(r"\biso\s*27001\b", full_low):
+        required_certs.append("ISO 27001 Certification")
 
     # Extract minimum project value from similar experience clause if available
-    if min_project_value == "NOT FOUND" and similar_experience != "NOT FOUND":
+    if min_project_value == "NOT SPECIFIED" and similar_experience != "NOT SPECIFIED":
         m_val = re.search(r"(?:Rs\.?|INR|₹)\s*[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?)|\b[\d,]+(?:\.\d+)?\s*(?:Crores?|Crs?\.?|Lakhs?|Lacs?)\b", similar_experience, re.I)
         if m_val:
             min_project_value = m_val.group(0).strip()
 
+    field_statuses = {
+        "annual_turnover": "VERIFIED" if main_bidder_turnover != "NOT SPECIFIED" else "NOT SPECIFIED",
+        "similar_work_experience": "VERIFIED" if similar_experience != "NOT SPECIFIED" else "NOT SPECIFIED",
+        "oem_authorization": "VERIFIED" if oem_auth_status != "NOT SPECIFIED" else "NOT SPECIFIED",
+        "non_blacklisting": "VERIFIED" if non_blacklisting_found else "NOT SPECIFIED",
+        "consortium_jv": "VERIFIED" if consortium_status != "NOT SPECIFIED" else "NOT SPECIFIED",
+        "startup_msme_exemptions": "VERIFIED" if startup_exemptions else "NOT SPECIFIED",
+    }
+
+    oem_summary = (
+        "OEM Authorization (MAF) mandatory." if oem_auth_status == "mandatory"
+        else (f"OEM Authorization conditional ({oem_auth_note[:120]})." if oem_auth_status == "conditional"
+              else ("OEM Authorization optional." if oem_auth_status == "optional" else "OEM Authorization: NOT SPECIFIED."))
+    )
     summary_assessment = (
-        f"Eligibility evaluated strictly from uploaded tender. "
-        f"Conditions define mandatory requirements set by the issuing department. "
+        f"Eligibility evaluated from substantive tender sections. "
         f"Main Bidder Turnover: {main_bidder_turnover}. "
-        f"{f'Cloud Service Provider (CSP) Turnover: {csp_turnover}. ' if csp_turnover != 'NOT FOUND' else ''}"
+        f"{f'Cloud Service Provider (CSP) Turnover: {csp_turnover}. ' if csp_turnover != 'NOT SPECIFIED' else ''}"
         f"Similar Experience: {similar_experience}. "
         f"Consortium: {consortium_status}. "
-        f"{'OEM MAF is strictly mandatory. ' if oem_auth_mandatory else ''}"
-        f"BIDDER ELIGIBILITY NOT ASSESSED — COMPANY PROFILE REQUIRED."
+        f"{oem_summary} "
+        f"{f'Startup/MSE Exemptions identified: {len(startup_exemptions)}. ' if startup_exemptions else ''}"
     ).strip()
 
     # Layer 1 Canonical Evidence Enrichment for Eligibility
     ce = getattr(index, "canonical_evidence", None) if index else None
     if ce:
-        if main_bidder_turnover == "NOT FOUND":
+        if main_bidder_turnover == "NOT SPECIFIED":
             to_reqs = [r for r in ce.all_requirements if "turnover" in r.requirement_category.value.lower() or "turnover" in r.interpreted_meaning.lower()]
-            if to_reqs:
+            if to_reqs and "not exceeding" not in (to_reqs[0].original_text or "").lower():
                 main_bidder_turnover = to_reqs[0].extracted_value
                 avg_turnover = to_reqs[0].extracted_value
                 turnover_page = to_reqs[0].source_page_number
-        if similar_experience == "NOT FOUND":
+                field_statuses["annual_turnover"] = "VERIFIED"
+        if similar_experience == "NOT SPECIFIED":
             exp_reqs = [r for r in ce.all_requirements if "experience" in r.interpreted_meaning.lower() or "similar" in r.interpreted_meaning.lower()]
             if exp_reqs:
-                similar_experience = exp_reqs[0].extracted_value or exp_reqs[0].interpreted_meaning
+                similar_experience = (exp_reqs[0].extracted_value or exp_reqs[0].interpreted_meaning)[:320]
                 similar_work_page = exp_reqs[0].source_page_number
-        for req in ce.all_requirements:
-            if req.status.value == "VERIFIED" and req.requirement_category.value in ("Eligibility & PQ Criteria", "Financial Standing & Turnover"):
-                if not any(req.extracted_value.lower() in c.department_requirement.lower() for c in conditions if req.extracted_value):
-                    conditions.append(
-                        EligibilityCondition(
-                            category=req.requirement_category.value,
-                            entity_role="Main Bidder",
-                            department_requirement=req.interpreted_meaning or req.original_text,
-                            clause_heading=f"Clause (Page {req.source_page_number})",
-                            verbatim_evidence=req.original_text[:350],
-                            is_mandatory=(req.classification.value == "MANDATORY"),
-                            supporting_document_required="Documentary proof as per tender terms",
-                            disqualification_effect="Disqualification in Pre-Qualification stage",
-                            source_page=req.source_page_number,
-                            source_file=req.source_filename,
-                            document_id=default_doc_id,
-                        )
-                    )
+                field_statuses["similar_work_experience"] = "VERIFIED"
+
+    for cond in conditions:
+        if getattr(cond, "responsible_party", "Unspecified") == "Unspecified":
+            cond.responsible_party = _detect_responsible_party(cond.verbatim_evidence or cond.department_requirement)
 
     return EligibilityAnalysis(
-        annual_turnover_requirement=main_bidder_turnover if main_bidder_turnover != "NOT FOUND" else "NOT FOUND",
+        annual_turnover_requirement=main_bidder_turnover,
         annual_turnover_page=turnover_page,
-        average_turnover_requirement=avg_turnover if avg_turnover != "NOT FOUND" else "NOT FOUND",
-        main_bidder_turnover=main_bidder_turnover if main_bidder_turnover != "NOT FOUND" else "NOT FOUND",
-        consortium_member_turnover="NOT FOUND",
-        oem_turnover=oem_turnover if oem_turnover != "NOT FOUND" else "NOT FOUND",
-        subcontractor_partner_turnover=csp_turnover if csp_turnover != "NOT FOUND" else "NOT FOUND",
+        average_turnover_requirement=avg_turnover,
+        main_bidder_turnover=main_bidder_turnover,
+        consortium_member_turnover="NOT SPECIFIED",
+        oem_turnover=oem_turnover,
+        subcontractor_partner_turnover=csp_turnover,
         turnover_entity_breakdown=turnover_breakdown,
-        similar_work_experience=similar_experience if similar_experience != "NOT FOUND" else "NOT FOUND",
+        similar_work_experience=similar_experience,
         similar_work_page=similar_work_page,
         financial_eligibility_page=fin_eligibility_page,
-        minimum_project_value=min_project_value if min_project_value != "NOT FOUND" else "NOT FOUND",
-        completed_projects_count="As per tender qualification schedule",
-        government_project_experience="Required as per qualification criteria" if "government" in summary_assessment.lower() else "NOT FOUND",
+        minimum_project_value=min_project_value,
+        completed_projects_count="NOT SPECIFIED",
+        government_project_experience="Required as per qualification criteria" if "government" in similar_experience.lower() else "NOT SPECIFIED",
         required_certifications=required_certs,
-        company_registration_requirements="Certificate of Incorporation / Registration" if any("incorporation" in r.text.lower() for r in records) else "NOT FOUND",
-        gst_and_pan_requirements="Active GSTIN and PAN Registration mandatory",
+        company_registration_requirements="Certificate of Incorporation / Registration" if any("incorporation" in r.text.lower() for r in substantive_records) else "NOT SPECIFIED",
+        gst_and_pan_requirements="GST / Income-Tax Registration verified in tender" if any("GST" in c or "PAN" in c for c in required_certs) else "NOT SPECIFIED",
         oem_authorization_mandatory=oem_auth_mandatory,
-        consortium_joint_venture_allowed=consortium_status if consortium_status != "NOT FOUND" else "NOT FOUND",
+        oem_authorization_status=oem_auth_status,
+        oem_authorization_details=oem_auth_note,
+        consortium_joint_venture_allowed=consortium_status,
         conditions=conditions,
+        startup_msme_exemptions=startup_exemptions,
+        verification_status="VERIFIED" if conditions else "NOT SPECIFIED",
+        field_statuses=field_statuses,
         summary_assessment=summary_assessment,
     )
 
@@ -1595,16 +2446,30 @@ def extract_eligibility_conditions(
 # ---------------------------------------------------------------------------
 
 def extract_technical_specifications(
-    records: List[PageRecord], index: TenderDocumentIndex
+    records: List[PageRecord],
+    index: Optional[TenderDocumentIndex] = None,
+    structure_index: Optional[Any] = None,
+    rag_evidence: Optional[List[Any]] = None,
+    use_llm: bool = False,
 ) -> Tuple[TechnicalSpecificationAnalysis, OEMRequirementAnalysis, ItemWiseComplianceMatrix]:
-    """Extracts technical items directly from PDF tables and specification schedules with multi-column preservation,
-    equipment subsystem grouping, item-specific quantity binding, and multi-page continuation tracking."""
+    """Extracts technical items using Phase A structure context, rejecting GCC/ITB/TOC/portal noise."""
     if not records:
         return TechnicalSpecificationAnalysis(), OEMRequirementAnalysis(), ItemWiseComplianceMatrix()
 
     default_page = records[0].page_number
     default_file = records[0].filename
     default_doc_id = records[0].document_id
+    page_by_num: Dict[int, PageRecord] = {r.page_number: r for r in records}
+
+    toc_pages: Set[int] = set(getattr(structure_index, "toc_pages", []) or [])
+    portal_pages: Set[int] = set(getattr(structure_index, "portal_instruction_pages", []) or [])
+    non_substantive = toc_pages | portal_pages
+    substantive_records = [r for r in records if r.page_number not in non_substantive] or records
+    is_empanelment_no_boq = bool(
+        structure_index
+        and getattr(structure_index, "is_empanelment", False)
+        and not getattr(structure_index, "has_conventional_boq", True)
+    )
 
     tech_items: List[TechnicalSpecificationItem] = []
     oem_items: List[OEMRequirementItem] = []
@@ -1710,29 +2575,63 @@ def extract_technical_specifications(
             return "Deliverables"
 
     # 1. PARSE STRUCTURED BOQ ITEMS DYNAMICALLY FROM BILL_OF_QUANTITIES_BOQ SECTIONS
+    _NON_BOQ_SECTION_TYPES = {
+        "TABLE_OF_CONTENTS",
+        "PORTAL_AND_SUBMISSION_INSTRUCTIONS",
+        "GENERAL_CONDITIONS_OF_CONTRACT",
+        "SPECIAL_CONDITIONS_OF_CONTRACT",
+        "BID_DATA_SHEET",
+        "CONTRACTUAL_AND_LEGAL_TERMS",
+        "ELIGIBILITY_AND_QUALIFICATION",
+        "STARTUP_AND_MSE_EXEMPTIONS",
+    }
+
+    def _is_non_boq_noise_desc(desc_str: str) -> bool:
+        dl = desc_str.strip().lower()
+        return bool(
+            not dl
+            or len(dl) < 3
+            or "https://" in dl
+            or "http://" in dl
+            or "e-tendering portal" in dl
+            or dl.startswith("|")
+            or re.match(r"^(?:itb\s*\d+|gcc\s*\d+|scc\s*\d+|col\s*\d+)$", dl)
+            or any(g in dl for g in (
+                "contractdocuments", "supplier's and employer", "pricebasis", "freight/ transportation",
+                "total in figures", "total in words", "grand total", "quoted rate", "quoted amount",
+                "payment for ", "storage of delivered", "terms of payment", "security deposit",
+            ))
+        )
+
     def _is_candidate_boq_record(r) -> bool:
-        sec = getattr(r, "standard_section_name", None)
+        if r.page_number in non_substantive:
+            return False
+        sec_node = structure_index.get_section_for_page(r.page_number) if structure_index else None
+        sec_type_val = sec_node.standard_section_name.value if sec_node else getattr(r, "standard_section_name", None)
+        if sec_type_val in _NON_BOQ_SECTION_TYPES:
+            return False
+
         txt_low = r.text.lower()
 
         # Strict exclusion of pure administrative / contractual / ITB sections unless explicit BOQ schedule is present
         if any(bad in txt_low for bad in (
             "general conditions of contract", "instructions to bidder", "pre-qualification criteria",
             "declaration by the bidder", "model form for emd", "non-blacklisting", "integrity pact", "local content declaration",
-            "rate of penalty", "delay for supply"
+            "rate of penalty", "delay for supply", "bid data sheet"
         )) and not any(boq_cue in txt_low for boq_cue in (
             "schedule xii", "schedule xiii", "schedule of requirements", "total un-price",
             "unpriced bill of material", "bill of quantities", "quoted equipment compliance sheet", "item(s) name to be procured"
         )):
             return False
 
-        if sec == "BILL_OF_QUANTITIES_BOQ":
+        if sec_type_val == "BILL_OF_QUANTITIES_BOQ":
             return True
 
         if any(k in txt_low for k in (
             "total un-price bill of material", "bill of materials for the project", "bill of quantities",
             "bill of quantity", "bill of material", "unpriced bill of material", "un-price bill of material",
             "schedule of requirements", "schedule of requirement", "schedule of items", "schedule of goods",
-            "deployment of project components", "commercial bid abstract", "price schedule", "price bid abstract",
+            "deployment of project components", "commercial bid abstract", "price bid abstract",
             "quoted equipment compliance sheet", "form 11b", "form-11b", "schedule xii", "schedule xiii",
             "item(s) name to be procured"
         )):
@@ -1743,7 +2642,20 @@ def extract_technical_specifications(
 
         return False
 
-    boq_records = [r for r in records if _is_candidate_boq_record(r)]
+    boq_records = [] if is_empanelment_no_boq else [r for r in substantive_records if _is_candidate_boq_record(r)]
+    # Include multi-page BOQ continuation pages immediately following a detected BOQ page
+    boq_page_set = {b.page_number for b in boq_records}
+    for r in records:
+        if r.page_number not in boq_page_set and (r.page_number - 1) in boq_page_set:
+            tl = (r.text or "").lower()
+            if (
+                any(h in tl for h in ("sl no", "sl. no", "s.no", "sr. no", "item"))
+                and any(q in tl for q in ("qty", "quantity", "unit", "uom"))
+                and "financial bid" not in tl
+            ):
+                boq_records.append(r)
+                boq_page_set.add(r.page_number)
+    boq_records.sort(key=lambda b: b.page_number)
     parsed_boq_pages: Set[int] = set()
     seen_item_keys: Set[Tuple[int, str]] = set()
 
@@ -1871,8 +2783,13 @@ def extract_technical_specifications(
                     item_no = int(clean_no)
                     desc_full = cells[c_desc] if c_desc < len(cells) else cells[1]
 
-                    # Filter out non-equipment rows (e.g. table headers or totals)
-                    if any(bad in desc_full.lower() for bad in ("description", "particulars", "total price", "grand total", "gst", "make", "model", "document enclosed")):
+                    # Filter out non-equipment rows (table headers or totals, without skipping "Preferred make" specs)
+                    desc_low = desc_full.lower().strip()
+                    if (
+                        any(bad in desc_low for bad in ("total price", "grand total", "document enclosed"))
+                        or re.match(r"^(?:description|particulars|make|model|gst)\b", desc_low)
+                        or _is_non_boq_noise_desc(desc_full)
+                    ):
                         continue
 
                     item_key = (item_no, re.sub(r"[^a-z0-9]", "", desc_full.lower())[:30])
@@ -2111,8 +3028,12 @@ def extract_technical_specifications(
                         )
                     )
 
-    for rec in records:
+    for rec in ([] if is_empanelment_no_boq else substantive_records):
         if rec.page_number in parsed_boq_pages:
+            continue
+        sec_node_p2 = structure_index.get_section_for_page(rec.page_number) if structure_index else None
+        sec_type_p2 = sec_node_p2.standard_section_name.value if sec_node_p2 else getattr(rec, "standard_section_name", None)
+        if sec_type_p2 in _NON_BOQ_SECTION_TYPES:
             continue
         text = rec.text
         text_lower = text.lower()
@@ -2440,53 +3361,78 @@ def extract_technical_specifications(
                                 )
                             )
 
-    # 2. Extract Key-Value specification lines (for documents where specs are in colon-separated blocks)
-    if len(tech_items) < 4:
-        for rec in records:
-            if any(k in rec.text.lower() for k in ["specification", "schedule of requirement", "annexure", "technical feature"]):
-                for line in rec.text.split("\n"):
-                    if ":" in line:
-                        parts = [p.strip() for p in line.split(":", 1)]
-                        key = parts[0]
-                        val = parts[1]
-                        if (
-                            any(p in key.lower() for p in ["processor", "ram", "memory", "storage", "ssd", "hdd", "display", "monitor", "camera", "resolution", "sensor", "port", "switch", "controller", "power", "form factor", "chipset", "operating system"])
-                            and len(val) >= 4
-                        ):
-                            norm_key = key.lower()[:30]
-                            if norm_key not in seen_params:
-                                seen_params.add(norm_key)
-                                tech_items.append(
-                                    TechnicalSpecificationItem(
-                                        item_name=key,
-                                        required_quantity="As per Schedule",
-                                        technical_specifications=val,
-                                        clause_heading=f"Specification Schedule (Page {rec.page_number})",
-                                        verbatim_evidence=line.strip()[:150],
-                                        source_page=rec.page_number,
-                                        source_file=rec.filename,
-                                        document_id=rec.document_id,
-                                    )
-                                )
-                                compliance_items.append(
-                                    ComplianceMatrixItem(
-                                        requirement_id=f"REQ-TECH-{len(tech_items):03d}",
-                                        category=RequirementCategory.TECHNICAL.value,
-                                        item=key,
-                                        tender_requirement=key,
-                                        mandatory_specification=val,
-                                        tender_reference=f"{rec.filename} | Page {rec.page_number}",
-                                        compliance_assessment=IntelligentComplianceStatus.PENDING.value,
-                                        compliance_status=IntelligentComplianceStatus.PENDING.value,
-                                        is_mandatory=True,
-                                        source_page=rec.page_number,
-                                        source_file=rec.filename,
-                                        clause_reference=f"Specification Schedule (Page {rec.page_number})",
-                                        required_document_type="OEM Technical Datasheet / Specification Compliance Sheet",
-                                        remarks="OEM datasheet verification required",
-                                        document_id=rec.document_id,
-                                    )
-                                )
+    # 2. Extract Key-Value & Structured Table Technical Specifications (for annexures & colon-separated blocks)
+    if len(tech_items) < 4 and not is_empanelment_no_boq:
+        def _add_spec_param(key: str, val: str, ev_line: str, rec_obj) -> None:
+            norm_key = key.lower()[:30]
+            if norm_key in seen_params or _is_non_boq_noise_desc(key) or "portal" in key.lower() or "https://" in val.lower():
+                return
+            seen_params.add(norm_key)
+            tech_items.append(
+                TechnicalSpecificationItem(
+                    item_name=key,
+                    required_quantity="As per Schedule",
+                    technical_specifications=val,
+                    clause_heading=f"Specification Schedule (Page {rec_obj.page_number})",
+                    verbatim_evidence=ev_line.strip()[:150],
+                    source_page=rec_obj.page_number,
+                    source_file=rec_obj.filename,
+                    document_id=rec_obj.document_id,
+                )
+            )
+            compliance_items.append(
+                ComplianceMatrixItem(
+                    requirement_id=f"REQ-TECH-{len(tech_items):03d}",
+                    category=RequirementCategory.TECHNICAL.value,
+                    item=key,
+                    tender_requirement=key,
+                    mandatory_specification=val,
+                    tender_reference=f"{rec_obj.filename} | Page {rec_obj.page_number}",
+                    compliance_assessment=IntelligentComplianceStatus.PENDING.value,
+                    compliance_status=IntelligentComplianceStatus.PENDING.value,
+                    is_mandatory=True,
+                    source_page=rec_obj.page_number,
+                    source_file=rec_obj.filename,
+                    clause_reference=f"Specification Schedule (Page {rec_obj.page_number})",
+                    required_document_type="OEM Technical Datasheet / Specification Compliance Sheet",
+                    remarks="OEM datasheet verification required",
+                    document_id=rec_obj.document_id,
+                )
+            )
+
+        for rec in substantive_records:
+            sec_node_kv = structure_index.get_section_for_page(rec.page_number) if structure_index else None
+            sec_type_kv = sec_node_kv.standard_section_name.value if sec_node_kv else getattr(rec, "standard_section_name", None)
+            if sec_type_kv in _NON_BOQ_SECTION_TYPES:
+                continue
+            txt_kv_low = rec.text.lower()
+            is_spec_page = sec_type_kv == "TECHNICAL_SPECIFICATIONS" or any(k in txt_kv_low for k in ["specification", "schedule of requirement", "annexure", "technical feature"])
+            if not is_spec_page:
+                continue
+            for tbl in getattr(rec, "tables", None) or []:
+                hdrs = [str(c or "").strip().lower() for c in (tbl.get("headers") or [])]
+                if any("bidder" in h and "detail" in h for h in hdrs):
+                    continue
+                if len(hdrs) >= 2 and any(k in " ".join(hdrs) for k in ("parameter", "specification", "feature", "component", "requirement", "item")):
+                    for rw in (tbl.get("rows") or []):
+                        cells = [str(c or "").strip() for c in rw]
+                        if len(cells) >= 3 and re.match(r"^\d+[.)]?$", cells[0]):
+                            p_key, p_val = cells[1], " | ".join(c for c in cells[2:] if c)
+                        elif len(cells) >= 2:
+                            p_key, p_val = cells[0], " | ".join(c for c in cells[1:] if c)
+                        else:
+                            continue
+                        if len(p_key) >= 3 and len(p_val) >= 3:
+                            _add_spec_param(p_key, p_val, f"{p_key}: {p_val}", rec)
+            for line in rec.text.split("\n"):
+                if ":" in line:
+                    parts = [p.strip() for p in line.split(":", 1)]
+                    key, val = parts[0], parts[1]
+                    if (
+                        any(p in key.lower() for p in ["processor", "ram", "memory", "storage", "ssd", "hdd", "display", "monitor", "camera", "resolution", "sensor", "ports", "switch", "controller", "power", "form factor", "chipset", "operating system"])
+                        and len(val) >= 4
+                    ):
+                        _add_spec_param(key, val, line, rec)
 
     # Filter out false-positive non-technical items (bare numbers, TOC/forms, portal URLs, markdown markers)
     def _is_valid_tech_item(item_name: str) -> bool:
@@ -2582,6 +3528,15 @@ def extract_technical_specifications(
             )
             break
 
+    # Extract any "Preferred make" / "Approved make" brand lists across all pages dynamically
+    for rec in records:
+        for m_pm in re.finditer(r"(?:Preferred|Approved|Acceptable)\s+makes?\s*[:\-]?\s*([^\n\r|]{3,140})", rec.text or "", re.I):
+            raw_brands = m_pm.group(1).strip()
+            for b in re.split(r"[,/;]+|\band\b|\bor\b", raw_brands):
+                b_clean = b.strip(" .:-")
+                if 2 <= len(b_clean) <= 35 and not any(w in b_clean.lower() for w in ("equivalent", "reputed", "tender", "spec", "model", "make")):
+                    specific_brands.add(b_clean)
+
     # Priority 2: Fallback if no specific MAF clause found but generic OEM authorization mentioned
     if not maf_clause_found:
         for rec in records:
@@ -2604,6 +3559,7 @@ def extract_technical_specifications(
                         source_page=rec.page_number,
                         source_file=rec.filename,
                         document_id=rec.document_id,
+
                     )
                 )
                 break
@@ -2621,6 +3577,7 @@ def extract_technical_specifications(
                         source_page=rec.page_number,
                         source_file=rec.filename,
                         document_id=rec.document_id,
+
                     )
                 )
                 break
@@ -2666,15 +3623,27 @@ def extract_technical_specifications(
 # ---------------------------------------------------------------------------
 
 def extract_commercial_and_legal(
-    records: List[PageRecord], index: TenderDocumentIndex, anchors: Dict[str, Any]
+    records: List[PageRecord],
+    index: Optional[TenderDocumentIndex] = None,
+    anchors: Optional[Dict[str, Any]] = None,
+    structure_index: Optional[Any] = None,
+    rag_evidence: Optional[List[Any]] = None,
+    use_llm: bool = False,
 ) -> Tuple[CommercialFinancialAnalysis, ContractualLegalAnalysis]:
-    """Extracts commercial and contractual clauses with ZERO generic boilerplates."""
+    """Extracts commercial and contractual clauses using Phase A clause resolution + Gemma verification."""
     if not records:
         return CommercialFinancialAnalysis(), ContractualLegalAnalysis()
 
+    anchors = anchors or {}
     default_page = records[0].page_number
     default_file = records[0].filename
     default_doc_id = records[0].document_id
+    page_by_num: Dict[int, PageRecord] = {r.page_number: r for r in records}
+
+    toc_pages: Set[int] = set(getattr(structure_index, "toc_pages", []) or [])
+    portal_pages: Set[int] = set(getattr(structure_index, "portal_instruction_pages", []) or [])
+    non_substantive = toc_pages | portal_pages
+    records = [r for r in records if r.page_number not in non_substantive] or records
 
     payment_terms = "NOT FOUND"
     payment_terms_page: Optional[int] = None
@@ -2795,14 +3764,20 @@ def extract_commercial_and_legal(
                 if pbg == "NOT FOUND":
                     pbg = "Not specified / Governed by 10% Security Deposit retention (Clause F.3)"
 
-        # Security Deposit / Retention (e.g. BWC Clause: Security Deposit of 5% retained as performance guarantee)
+        # Security Deposit / Retention (e.g. "Security Deposit of 5%" or "deposit 5% of the total value ... towards security deposit")
         if security_deposit == "NOT FOUND" and ("security deposit" in text_lower or "performance guarantee" in text_lower):
-            m_sec = re.search(r"(?:Security Deposit of\s*(\d+\s*%)[^\n\r.]*|Security Deposit[^\n\r.:]*?(?:₹|Rs\.?|INR)?\s*(\d+\s*%|\d+%\s*of\s*(?:the\s*)?total contract value)[^\n\r.]*)", flat_text, re.I)
+            m_sec = re.search(
+                r"(?:Security Deposit of\s*(\d+\s*%)[^\n\r.]*|"
+                r"deposit\s+(\d+\s*%)\s+of\s+(?:the\s+)?total\s+(?:value|order|contract)[^\n\r.]*security deposit[^\n\r.]*|"
+                r"Security Deposit[^\n\r.:]*?(?:₹|Rs\.?|INR)?\s*(\d+\s*%|\d+%\s*of\s*(?:the\s*)?total contract value)[^\n\r.]*)",
+                flat_text,
+                re.I,
+            )
             if m_sec:
+                pct_val = next((g.strip() for g in m_sec.groups() if g), "5%")
                 security_deposit = m_sec.group(0).strip()
                 security_deposit_page = rec.page_number
-                if pbg == "NOT FOUND":
-                    pbg = f"NOT SPECIFIED / Governed by Security Deposit ({m_sec.group(1).strip() if m_sec.group(1) else '5%'} retained as performance guarantee)"
+                # Never fabricate PBG from Security Deposit
 
         # Liquidated Damages / Delay Penalties
         if ld_penalties == "NOT FOUND" and any(k in text_lower for k in ["liquidated damages", "liquidated damage", "penalty for delay", "delay in delivery", "ld clause", "rate of penalty", "penalty for not completed", "delay for supply"]):
@@ -2860,6 +3835,7 @@ def extract_commercial_and_legal(
                         source_page=rec.page_number,
                         source_file=rec.filename,
                         document_id=rec.document_id,
+
                     )
                 )
 
@@ -2882,6 +3858,7 @@ def extract_commercial_and_legal(
                         source_page=rec.page_number,
                         source_file=rec.filename,
                         document_id=rec.document_id,
+
                     )
                 )
             if m_res and "Fault Restoration SLA" not in seen_clauses:
@@ -2896,6 +3873,7 @@ def extract_commercial_and_legal(
                         source_page=rec.page_number,
                         source_file=rec.filename,
                         document_id=rec.document_id,
+
                     )
                 )
 
@@ -2921,10 +3899,8 @@ def extract_commercial_and_legal(
                 if m_adv:
                     advance_payment = m_adv.group(0).strip()
 
-        # Delivery Obligations
-        if delivery_obligations == "NOT FOUND" and ("8–12 weeks" in flat_text or "8-12 weeks" in flat_text):
-            delivery_obligations = "Delivery of all Products within 8–12 weeks from date of issuance of formal Purchase Order; Entire completion of supply, installation, testing and commissioning within 90 days from inspection (Clause B & C)"
-        elif delivery_obligations == "NOT FOUND" and any(k in text_lower for k in ("delivery", "supply of item", "completion period", "delivery period", "time for supply")):
+        # Delivery Obligations (generic extraction from actual PDF text)
+        if delivery_obligations == "NOT FOUND" and any(k in text_lower for k in ("delivery", "supply of item", "completion period", "delivery period", "time for supply", "weeks", "days")):
             m_del = re.search(r"(?:time for supply of item|delivery schedule expected|delivery period|time of delivery|delivery of all products|complete the delivery|delivery shall be completed|delivered within|delivery within)\s*(?:is|should be|shall be|expected)?\s*[:\-–]?\s*([^\n\r.]+?(?:days?|weeks?|months?)|D\s*\+\s*\d+\s*Days?)[^\n\r.]*", flat_text, re.I)
             if m_del:
                 delivery_obligations = m_del.group(0).strip()
@@ -2932,23 +3908,21 @@ def extract_commercial_and_legal(
                 m_d = re.search(r"[^\n\r.]*?\b(D\s*\+\s*\d+\s*Days?)[^\n\r.]*", text, re.I)
                 if m_d:
                     delivery_obligations = m_d.group(0).strip()
-            elif re.search(r"\bwithin\s*\d+(?:\s*\+\s*\d+)?\s*days\b", text, re.I):
-                m_days = re.search(r"[^\n\r.]*?\bwithin\s*\d+(?:\s*\+\s*\d+)?\s*days[^\n\r.]*", text, re.I)
+            elif re.search(r"\bwithin\s*\d+(?:\s*[-–+]\s*\d+)?\s*(?:days|weeks|months)\b", text, re.I):
+                m_days = re.search(r"[^\n\r.]*?\bwithin\s*\d+(?:\s*[-–+]\s*\d+)?\s*(?:days|weeks|months)[^\n\r.]*", text, re.I)
                 if m_days:
                     delivery_obligations = m_days.group(0).strip()
 
-        # Contract Duration
-        if contract_duration == "NOT FOUND" and ("contractual period of three (3) years" in flat_text.lower() or "contract period of 3 years" in flat_text.lower() or "total contractual period of three" in flat_text.lower()):
-            contract_duration = "3 Years (Manpower & Comprehensive Warranty period of 3 years, Clause F.2 & Clause I)"
-        elif contract_duration == "NOT FOUND" and ("contractual period" in text_lower or "contract period" in text_lower):
-            m_cd = re.search(r"(?:contractual period of\s*[\d\w\s\(\)]+years?|contract period of\s*[\d\w\s\(\)]+years?)[^\n\r.]*", flat_text, re.I)
+        # Contract Duration (generic extraction from actual PDF text)
+        if contract_duration == "NOT FOUND" and ("contractual period" in text_lower or "contract period" in text_lower or "period of contract" in text_lower):
+            m_cd = re.search(r"(?:(?:total\s+)?contractual\s+period(?:\s+of)?|contract\s+period(?:\s+of)?|period\s+of\s+contract(?:\s+is|\s+shall\s+be)?)\s*[\d\w\s\(\)]{1,35}?(?:years?|yrs?|months?|mths?)[^\n\r.]*", flat_text, re.I)
             if m_cd:
                 contract_duration = m_cd.group(0).strip()
 
         # Termination
         if "termination" in text_lower:
-            m_term_conv = re.search(r"(?:termination for convenience[^\n\r.]{10,180}|right to terminate the process[^\n\r.]{10,180})", flat_text, re.I)
-            m_term = re.search(r"(?:termination for default|right to terminate|termination clause)[^\n\r.]{15,180}", flat_text, re.I)
+            m_term_conv = re.search(r"(?:termination for convenience[^\n\r]{10,280}|right to terminate the process[^\n\r]{10,280})", flat_text, re.I)
+            m_term = re.search(r"(?:termination for default|right to terminate|termination clause|terminate the contract)[^\n\r]{15,320}", flat_text, re.I)
             if m_term_conv and "Termination for Convenience" not in seen_clauses:
                 seen_clauses.add("Termination for Convenience")
                 legal_clauses.append(
@@ -2961,6 +3935,7 @@ def extract_commercial_and_legal(
                         source_page=rec.page_number,
                         source_file=rec.filename,
                         document_id=rec.document_id,
+
                     )
                 )
             if termination_conditions == "NOT FOUND" and m_term:
@@ -3001,6 +3976,7 @@ def extract_commercial_and_legal(
                         source_page=rec.page_number,
                         source_file=rec.filename,
                         document_id=rec.document_id,
+
                     )
                 )
 
@@ -3043,29 +4019,29 @@ def extract_commercial_and_legal(
         inherited_fee = None
 
     # Discover explicit EMD exemption rules strictly from tender document text (Zero hallucinations)
-    emd_exemption_found = "NOT FOUND"
+    emd_exemption_found = "NOT SPECIFIED"
     for rec in records:
         txt_low = rec.text.lower()
         if any(kw in txt_low for kw in ["exemption", "exempted", "msme", "nsic", "udyam"]):
             m_ex = re.search(
-                r"((?:exemption|exempted|msme|nsic|udyam)[^\n\r.:]*?(?:from\s*(?:payment\s*of\s*)?(?:emd|bid security|tender fee)|is\s*exempted|are\s*exempted)[^\n\r.]*)",
+                r"([^\n.]*(?:exemption|exempted|msme|nsic|udyam)[^\n.]*?(?:emd|bid security|tender fee)[^\n.]*)",
                 rec.text,
                 re.I,
             )
             if m_ex:
-                emd_exemption_found = m_ex.group(1).strip()
+                emd_exemption_found = _clean_text_span(m_ex.group(1))[:240]
                 break
             m_ex2 = re.search(
-                r"((?:emd|bid security|tender fee)[^\n\r.:]*?(?:exemption|exempted|concession)[^\n\r.]*)",
+                r"([^\n.]*(?:emd|bid security|tender fee)[^\n.]*?(?:exemption|exempted|concession)[^\n.]*)",
                 rec.text,
                 re.I,
             )
             if m_ex2:
-                emd_exemption_found = m_ex2.group(1).strip()
+                emd_exemption_found = _clean_text_span(m_ex2.group(1))[:240]
                 break
 
     # Discover explicit bill-retention clause (separate from PBG) strictly from tender text
-    retention_val = "NOT FOUND"
+    retention_val = "NOT SPECIFIED"
     for rec in records:
         txt_low = rec.text.lower()
         if "retention money" in txt_low or "retained from each" in txt_low or "retained from running" in txt_low:
@@ -3078,22 +4054,25 @@ def extract_commercial_and_legal(
                 retention_val = m_ret.group(1).strip()
                 break
 
-    # Dynamic Warranty duration & obligation extraction strictly from tender text
-    warranty_costs = "Comprehensive warranty included in bid price"
+    # Dynamic Warranty duration & obligation extraction strictly from tender text (no boilerplate fallback)
+    warranty_costs = "NOT SPECIFIED"
     for rec in records:
-        txt_l = rec.text.lower()
-        if "warranty" in txt_l:
+        flat_w = " ".join((rec.text or "").split())
+        if "warranty" in flat_w.lower():
             m_w = re.search(
-                r"(?:comprehensive\s+(?:onsite\s+)?warranty(?:\s+period)?(?:\s+for|\s+of|\s+shall\s+be)?\s*[\d\w\s\(\)]+years?|warranty\s+(?:period\s+)?(?:of|shall be)\s*[\d\w\s\(\)]+years?[^\n\r.]*|(?:\d+|\bthree\b|\b3\b|\bfive\b|\b5\b)\s*years?\s*(?:comprehensive\s+)?(?:onsite\s+)?warranty[^\n\r.]*)",
-                rec.text,
+                r"(?:warranty\s+period\s*[:\-]?\s*[^.]{5,200}?\b\d+\s*(?:\([^)]+\)\s*)?years?[^.]*|"
+                r"comprehensive\s+(?:onsite\s+)?warranty(?:\s+period)?(?:\s+for|\s+of|\s+shall\s+be)?\s*[\d\w\s\(\)]+years?|"
+                r"warranty\s+(?:period\s+)?(?:of|shall be)\s*[\d\w\s\(\)]+years?[^.]*|"
+                r"(?:\d+|\bthree\b|\b3\b|\bfive\b|\b5\b)\s*years?\s*(?:comprehensive\s+)?(?:onsite\s+)?warranty[^.]*)",
+                flat_w,
                 re.I,
             )
             if m_w:
-                warranty_costs = m_w.group(0).strip()
+                warranty_costs = m_w.group(0).strip()[:240]
                 break
 
-    # Structured Milestone percentage extraction
-    milestone_terms = payment_terms if payment_terms != "NOT FOUND" else "Milestone payments as per tender schedule"
+    # Structured Milestone percentage extraction (no boilerplate default)
+    milestone_terms = payment_terms if payment_terms != "NOT FOUND" else "NOT SPECIFIED"
     for rec in records:
         if any(k in rec.text.lower() for k in ("milestone", "stage of payment", "break-up of payment", "breakup of payment", "payment schedule")):
             pct_lines = [ln.strip() for ln in rec.text.splitlines() if re.search(r"\b\d{1,2}%\b", ln) and len(ln.strip()) <= 120]
@@ -3126,44 +4105,159 @@ def extract_commercial_and_legal(
                 if price_validity == "NOT FOUND" and ("validity" in meaning_lower or "bid validity" in meaning_lower):
                     price_validity = req.extracted_value or req.interpreted_meaning
 
+    # Stage D: GCC/SCC Clause Resolution + Gemma Semantic Interpretation for Commercial & Legal
+    def _is_pointer_or_noise(val: Optional[str]) -> bool:
+        if not val or val in ("NOT FOUND", "NOT SPECIFIED"):
+            return True
+        low = val.lower()
+        return bool(
+            "certification of relation clause" in low
+            or re.search(r"clause\s+\d+\s+of\s+(?:gcc|scc)\s+terms\s+of\s+payment", low)
+            or (len(low) < 90 and re.search(r"-\s*clause\s+\d+\s+of\s+(?:gcc|scc)", low))
+        )
+
+    if structure_index is not None and hasattr(structure_index, "resolve_clause_reference"):
+        if _is_pointer_or_noise(pbg):
+            c_pbg = structure_index.resolve_clause_reference("Contract Performance Security Clause 24 of GCC") or structure_index.resolve_clause_reference("Performance Security")
+            if c_pbg and c_pbg.get("body"):
+                pbg = f"{c_pbg['body'][:280]} [Page {c_pbg['page_number']}]"
+        if _is_pointer_or_noise(dispute_resolution):
+            c_disp = structure_index.resolve_clause_reference("Settlement of Disputes Clause 14 of GCC")
+            if c_disp and c_disp.get("body"):
+                dispute_resolution = f"{c_disp['body'][:280]} [Page {c_disp['page_number']}]"
+        if _is_pointer_or_noise(ld_penalties):
+            ld_penalties = "NOT FOUND"
+            c_ld = structure_index.resolve_clause_reference("Completion Time Guarantee Clause 19 of GCC")
+            if c_ld and c_ld.get("body"):
+                ld_penalties = f"{c_ld['body'][:280]} [Page {c_ld['page_number']}]"
+                ld_penalties_page = int(c_ld["page_number"])
+
+    if use_llm and rag_evidence:
+        from .intelligence_prompts import COMMERCIAL_LEGAL_EXTRACTION_PROMPT
+        gemma_cl = _interpret_dimension_with_gemma(COMMERCIAL_LEGAL_EXTRACTION_PROMPT, rag_evidence, page_by_num, max_tokens=512)
+        if gemma_cl:
+            def _cl_val(k: str) -> Tuple[Optional[str], Optional[int]]:
+                item = gemma_cl.get(k)
+                if isinstance(item, dict) and item.get("status") == "VERIFIED" and item.get("value"):
+                    sp = int(item.get("source_page") or 0)
+                    if sp in page_by_num:
+                        return str(item["value"]).strip(), sp
+                return None, None
+
+            gp, _ = _cl_val("performance_security_pbg")
+            if gp and pbg == "NOT FOUND":
+                pbg = gp
+            gpay, gpay_p = _cl_val("payment_terms")
+            if gpay and payment_terms == "NOT FOUND":
+                payment_terms, payment_terms_page = gpay, gpay_p or payment_terms_page
+            gld, gld_p = _cl_val("liquidated_damages")
+            if gld and ld_penalties == "NOT FOUND":
+                ld_penalties, ld_penalties_page = gld, gld_p or ld_penalties_page
+            gdisp, _ = _cl_val("dispute_resolution")
+            if gdisp and dispute_resolution == "NOT FOUND":
+                dispute_resolution = gdisp
+            gval, _ = _cl_val("bid_validity")
+            if gval and price_validity == "NOT FOUND":
+                price_validity = gval
+
+    # Extract genuine clauses for tax, AMC, agreement, indemnity, insurance, confidentiality without fabricating defaults
+    full_txt_all = "\n".join((r.text or "") for r in records)
+    full_low_all = full_txt_all.lower()
+
+    m_tax = re.search(
+        r"([^\n.]*(?:inclusive of all (?:charges|taxes)|exclusive of gst|gst\s+extra|gst\s+applicable|total tax amount|for\s+[^\n.]{3,40}inclusive)[^\n.]*)",
+        full_txt_all,
+        re.I,
+    )
+    taxes_terms = _clean_text_span(m_tax.group(1))[:220] if m_tax else "NOT SPECIFIED"
+
+    m_amc = re.search(
+        r"((?:annual maintenance|amc)[^\n.]{10,220})",
+        full_txt_all,
+        re.I,
+    )
+    amc_terms = _clean_text_span(m_amc.group(1))[:220] if m_amc else "NOT SPECIFIED"
+
+    # Guard against stamp-paper fee snippets and pre-bid query windows in delivery_obligations
+    if delivery_obligations != "NOT FOUND" and (
+        re.search(r"^\d+/\-\s*within", delivery_obligations.strip(), re.I)
+        or any(q_cue in delivery_obligations.lower() for q_cue in ("query", "floating of inquiry", "pre-bid"))
+    ):
+        delivery_obligations = "NOT FOUND"
+    if delivery_obligations == "NOT FOUND":
+        m_deliv = re.search(
+            r"(?:Delivery and installation|Supply and installation|Completion period|Delivery Period)[^\n.]{5,180}(?:within\s+\w+\s+(?:days?|weeks?|months?)[^\n.]*)",
+            full_txt_all,
+            re.I,
+        )
+        if m_deliv:
+            delivery_obligations = _clean_text_span(m_deliv.group(0))[:220]
+
+    # Build grounded practical bidder impact analysis
+    impact_parts = []
+    if inherited_emd:
+        impact_parts.append(f"EMD={inherited_emd}")
+    if inherited_fee:
+        impact_parts.append(f"Tender Fee={inherited_fee}")
+    if security_deposit != "NOT FOUND":
+        impact_parts.append(f"Security Deposit={security_deposit[:100]}")
+    if pbg != "NOT FOUND":
+        impact_parts.append(f"PBG={pbg[:100]}")
+    if payment_terms != "NOT FOUND":
+        impact_parts.append(f"Payment={payment_terms[:110]}")
+    if ld_penalties != "NOT FOUND":
+        impact_parts.append(f"LD={ld_penalties[:100]}")
+    if advance_payment == "NOT FOUND" and payment_terms != "NOT FOUND":
+        impact_parts.append("No advance payment specified; bidder bears upfront procurement/working-capital exposure until acceptance")
+    impact_summary = " | ".join(impact_parts) if impact_parts else "Commercial terms partially specified; verify missing clauses before bidding."
+
     commercial = CommercialFinancialAnalysis(
         estimated_value=inherited_est_val,
         estimated_value_page=default_page if inherited_est_val else None,
         emd_amount=inherited_emd,
         emd_page=default_page if inherited_emd else None,
-        emd_amount_and_mode=inherited_emd or "NOT FOUND",
-        emd_exemption_rules=emd_exemption_found,
+        emd_amount_and_mode=inherited_emd or "NOT SPECIFIED",
+        emd_exemption_rules=emd_exemption_found if emd_exemption_found != "NOT FOUND" else "NOT SPECIFIED",
         tender_fee=inherited_fee,
-        tender_fee_details=inherited_fee or "As per tender notice",
+        tender_fee_details=inherited_fee or "NOT SPECIFIED",
         payment_terms=payment_terms,
         payment_terms_page=payment_terms_page,
-        advance_payment_allowed=advance_payment,
-        milestone_payments=milestone_terms,
-        retention_amount=retention_val,
-        performance_bank_guarantee_pbg=pbg,
-        security_deposit=security_deposit,
+        advance_payment_allowed=advance_payment if advance_payment != "NOT FOUND" else "NOT SPECIFIED",
+        milestone_payments=milestone_terms if milestone_terms != "NOT FOUND" else "NOT SPECIFIED",
+        retention_amount=retention_val if retention_val != "NOT FOUND" else "NOT SPECIFIED",
+        performance_bank_guarantee_pbg=pbg if pbg != "NOT FOUND" else "NOT SPECIFIED",
+        security_deposit=security_deposit if security_deposit != "NOT FOUND" else "NOT SPECIFIED",
         security_deposit_page=security_deposit_page,
-        taxes_and_duties_terms="GST and applicable duties as per statutory norms",
+        taxes_and_duties_terms=taxes_terms,
         price_validity_period=price_validity,
-        price_escalation_clause="Firm price contract" if any("firm price" in r.text.lower() for r in records) else "NOT FOUND",
-        penalties_and_liquidated_damages=ld_penalties,
+        price_escalation_clause="Firm price contract" if "firm price" in full_low_all else "NOT SPECIFIED",
+        penalties_and_liquidated_damages=ld_penalties if ld_penalties != "NOT FOUND" else "NOT SPECIFIED",
         penalties_and_liquidated_damages_page=ld_penalties_page,
-        warranty_costs_obligation=warranty_costs,
-        amc_maintenance_costs_obligation="As stipulated in scope of work",
-        bidder_impact_analysis=f"Commercial terms evaluated from tender: PBG={pbg}, LD={ld_penalties}.",
+        warranty_costs_obligation=warranty_costs if warranty_costs != "NOT FOUND" else "NOT SPECIFIED",
+        amc_maintenance_costs_obligation=amc_terms,
+        bidder_impact_analysis=impact_summary,
     )
 
+    for lc in legal_clauses:
+        if getattr(lc, "responsible_party", "Unspecified") == "Unspecified":
+            lc.responsible_party = _detect_responsible_party(lc.verbatim_evidence or lc.summary)
+
+    m_agree = re.search(r"([^\n.]*(?:execute\s+(?:an?\s+)?agreement|contract\s+agreement|stamp\s+paper)[^\n.]*)", full_txt_all, re.I)
+    m_indem = re.search(r"([^\n.]*\bindemnif\w*[^\n.]*)", full_txt_all, re.I)
+    m_ins = re.search(r"([^\n.]*\binsurance\b[^\n.]*)", full_txt_all, re.I)
+    m_conf = re.search(r"([^\n.]*\bconfidential\w*[^\n.]*)", full_txt_all, re.I)
+
     legal = ContractualLegalAnalysis(
-        agreement_requirements="Formal contract agreement as per tender terms",
-        contract_duration=contract_duration,
-        delivery_obligations=delivery_obligations,
-        delay_penalties=ld_penalties,
-        indemnity_and_liability="Indemnity as stipulated in tender conditions",
-        insurance_requirements="Insurance obligations as specified in tender clauses",
-        confidentiality="Confidentiality requirements as per tender agreement",
-        termination_conditions=termination_conditions,
-        dispute_resolution_and_jurisdiction=dispute_resolution,
-        force_majeure=force_majeure,
+        agreement_requirements=_clean_text_span(m_agree.group(1))[:220] if m_agree else "NOT SPECIFIED",
+        contract_duration=contract_duration if contract_duration != "NOT FOUND" else "NOT SPECIFIED",
+        delivery_obligations=delivery_obligations if delivery_obligations != "NOT FOUND" else "NOT SPECIFIED",
+        delay_penalties=ld_penalties if ld_penalties != "NOT FOUND" else "NOT SPECIFIED",
+        indemnity_and_liability=_clean_text_span(m_indem.group(1))[:220] if m_indem else "NOT SPECIFIED",
+        insurance_requirements=_clean_text_span(m_ins.group(1))[:220] if m_ins else "NOT SPECIFIED",
+        confidentiality=_clean_text_span(m_conf.group(1))[:220] if m_conf else "NOT SPECIFIED",
+        termination_conditions=termination_conditions if termination_conditions != "NOT FOUND" else "NOT SPECIFIED",
+        dispute_resolution_and_jurisdiction=dispute_resolution if dispute_resolution != "NOT FOUND" else "NOT SPECIFIED",
+        force_majeure=force_majeure if force_majeure != "NOT FOUND" else "NOT SPECIFIED",
         significant_risk_clauses=legal_clauses,
     )
 

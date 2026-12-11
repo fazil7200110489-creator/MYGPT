@@ -369,7 +369,12 @@ class CompanyAIService:
 
         # Handle attached document or resolve from contextual query references ("this resume", "this excel", "this invoice", "this pdf")
         file_type_mismatch_clarification = None
-        if document_id:
+        explicit_switched = conversation_context_manager.resolve_document_for_query(
+            session_id, message, allow_active_fallback=False
+        )
+        if explicit_switched and not explicit_switched.get("_file_type_mismatch"):
+            document_id = explicit_switched.get("id") or explicit_switched.get("document_id")
+        elif document_id:
             doc_meta = document_manager.get_document(document_id)
             if doc_meta:
                 conversation_context_manager.set_active_document(session_id, doc_meta)
@@ -514,8 +519,10 @@ class CompanyAIService:
             op = "general_question"
             task_type = None
 
-            # 1. Pure math / calculation check
-            if re.search(r"(\bcalculate\b|\bsolve\b|\d+(\.\d+)?\s*%\s*of\s*\d+(\.\d+)?|^\s*(\$|€|£|₹|Rs\.?)?\s*\d+(?:\.\d+)?\s*(?:[\+\-\*\/]\s*(\$|€|£|₹|Rs\.?)?\s*\d+(?:\.\d+)?\s*)+\.?\s*$)", message, re.I):
+            has_non_sheet_doc = active_doc_ext in (".pdf", ".docx", ".doc", ".txt") or active_doc_type not in ("", "EXCEL", "SPREADSHEET", "CODE", "IMAGE")
+
+            # 1. Pure math / calculation check (only when not operating on an active non-sheet document)
+            if not has_non_sheet_doc and re.search(r"(\bcalculate\b|\bsolve\b|\d+(\.\d+)?\s*%\s*of\s*\d+(\.\d+)?|^\s*(\$|€|£|₹|Rs\.?)?\s*\d+(?:\.\d+)?\s*(?:[\+\-\*\/]\s*(\$|€|£|₹|Rs\.?)?\s*\d+(?:\.\d+)?\s*)+\.?\s*$)", message, re.I):
                 probe_cap = "REASONING_MATH"
                 op = "CALCULATION"
             # 2. Coding / debugging / planning check
@@ -525,18 +532,21 @@ class CompanyAIService:
             ]):
                 probe_cap = "CODING"
                 op = "DEBUG" if "fix" in message.lower() or "debug" in message.lower() else ("PLANNING" if "build" in message.lower() or "develop" in message.lower() else "GENERATE")
-            # 3. Tender bundle / active tender document check (prioritized before Excel/Image sprint logic)
-            elif active_doc_type == "TENDER" or (
-                is_upload_msg and context_state and str(getattr(context_state, "active_document_type", "")).upper() == "TENDER"
-            ):
+            # 3. Upload notification or active document routing
+            elif is_upload_msg:
                 probe_cap = "DOCUMENT"
-                op = "EXTRACT" if (is_upload_msg or any(w in message.lower() for w in ["extract", "summarize", "summary", "overview"])) else "QA"
-            # 4. Spreadsheet file active check
-            elif active_doc_ext in (".xlsx", ".xls", ".csv", ".xlsm") or any(w in message.lower() for w in ["excel", "spreadsheet", "csv", "sheet"]):
+                op = "UPLOAD"
+            elif active_doc_type == "TENDER":
+                probe_cap = "DOCUMENT"
+                op = "EXTRACT" if any(w in message.lower() for w in ["extract", "summarize", "summary", "overview"]) else "QA"
+            # 4. Spreadsheet file active check (or Excel query when no PDF/DOCX is active)
+            elif active_doc_ext in (".xlsx", ".xls", ".csv", ".xlsm") or (
+                not has_non_sheet_doc and any(w in message.lower() for w in ["excel", "spreadsheet", "csv", "sheet"])
+            ):
                 probe_cap = "EXCEL_DATA"
                 op = "ANALYZE"
             # 5. Document file active check
-            elif active_doc_ext in (".pdf", ".docx", ".doc", ".txt") or any(w in message.lower() for w in ["pdf", "document", "resume", "contract", "tender"]):
+            elif active_doc_ext in (".pdf", ".docx", ".doc", ".txt") or any(w in message.lower() for w in ["pdf", "document", "resume", "contract", "tender", "invoice", "agreement", "boq"]):
                 probe_cap = "DOCUMENT"
                 op = "SUMMARY" if any(w in message.lower() for w in ["summarize", "summary"]) else "QA"
             # 6. Image active check
@@ -570,6 +580,55 @@ class CompanyAIService:
             structured_req.active_document = resolved_doc_ref
         if structured_req is not None:
             structured_req.task_id = task_id
+            # Keep document-bound requests (Excel export, calculations, follow-ups, comparisons) in Path B (DOCUMENT)
+            # when an active non-spreadsheet document is in context
+            if (
+                resolved_doc_ref
+                and active_doc_ext in (".pdf", ".docx", ".doc", ".txt")
+                and structured_req.capability in ("EXCEL_DATA", "REASONING_MATH", "GENERAL")
+                and not re.match(r"^\s*(hi|hello|hey|thanks|thank\s+you|bye)\b[.!?\s]*$", message, re.I)
+                and not re.match(r"^\s*\d+(?:\.\d+)?\s*[\+\-\*\/]\s*\d+(?:\.\d+)?\s*$", message.strip())
+            ):
+                structured_req.capability = "DOCUMENT"
+            elif (
+                resolved_doc_ref
+                and active_doc_ext in (".xlsx", ".xls", ".csv", ".xlsm")
+                and structured_req.capability in ("DOCUMENT", "REASONING_MATH", "GENERAL")
+                and not re.match(r"^\s*(hi|hello|hey|thanks|thank\s+you|bye)\b[.!?\s]*$", message, re.I)
+                and not re.match(r"^\s*\d+(?:\.\d+)?\s*[\+\-\*\/]\s*\d+(?:\.\d+)?\s*$", message.strip())
+            ):
+                structured_req.capability = "EXCEL_DATA"
+
+            # Populate comparison document IDs & filenames on StructuredRequest from session context
+            if structured_req.capability == "DOCUMENT" and (
+                (structured_req.operation or "").upper() == "COMPARE"
+                or re.search(r"\b(compare|comparison|differences?\s+between|versus|vs\.?)\b", message, re.I)
+            ):
+                try:
+                    from backend.app.services.general_document.context_resolver import document_context_resolver
+                    cmp_res = document_context_resolver.resolve(
+                        query=message,
+                        context=effective_context or context_state,
+                        request=structured_req,
+                        wants_multiple=True,
+                    )
+                    if cmp_res.docs and not cmp_res.needs_clarification:
+                        doc_ids = [
+                            str(d.get("document_id") or d.get("id") or "")
+                            for d in cmp_res.docs
+                            if d.get("document_id") or d.get("id")
+                        ]
+                        doc_names = [
+                            str(d.get("filename") or d.get("name") or "")
+                            for d in cmp_res.docs
+                            if d.get("filename") or d.get("name")
+                        ]
+                        structured_req.source_documents = doc_ids
+                        structured_req.files = doc_names
+                        structured_req.parameters["document_ids"] = doc_ids
+                        structured_req.parameters["filenames"] = doc_names
+                except Exception as e:
+                    logger.debug(f"Pre-execution comparison doc resolution skipped: {e}")
 
         # [CHAT TRACE] Marker 4 & Marker 5
         if use_nlp:
@@ -639,6 +698,7 @@ class CompanyAIService:
             verified_res.structured_data.get("suggested_questions", []) if isinstance(verified_res.structured_data, dict) else []
         )
         verified_company_res = CompanyAIResult(
+            success=verified_res.success,
             capability=cap_name,
             department=DepartmentEnum.GENERAL,
             intent=op_name.lower(),
@@ -696,6 +756,7 @@ class CompanyAIService:
             answer=final_answer,
             answer_type=verified_res.answer_type or "text",
             structured_data=verified_res.structured_data,
+            active_document=getattr(context_state, "active_document_name", None) if context_state else None,
             suggested_questions=sugg_qs,
             capability=cap_name,
             department="GENERAL",

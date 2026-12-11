@@ -104,7 +104,7 @@ class TenderExtractor:
 
     _DISK_CACHE_DIR = os.path.join("data", "cache", "extractions")
     _MAX_CACHE_ENTRIES = 48
-    _CACHE_VERSION = "v5"
+    _CACHE_VERSION = "v6"
 
     @staticmethod
     def _is_valid_org_candidate(val: str) -> bool:
@@ -478,9 +478,19 @@ class TenderExtractor:
                         cm = _CURRENCY_VALUE_RE.search(val)
                         if cm:
                             emd_s = cm.group(1).strip()
-                            # Guard against truncated "Rs 1" without unit when full figure is >2 digits
-                            if not re.fullmatch(r"(?:Rs\.?|INR|₹)\s*\d{1,2}", emd_s, re.I):
+                            if not re.search(r"\b(?:lakhs?|lacs?|crores?|crs?\.?|thousand)\b", emd_s, re.I):
+                                m_hu = re.search(r"\b(lakhs?|lacs?|crores?|crs?\.?|thousands?)\b", ll, re.I)
+                                if m_hu:
+                                    emd_s = f"{emd_s} {m_hu.group(1)}"
+                            # Guard against truncated 1-2 digit bare numbers (including .00 decimals) without unit
+                            if not re.fullmatch(r"(?:Rs\.?|INR|₹)\s*\d{1,2}(?:\.\d+)?", emd_s, re.I):
                                 self._add_candidate(bucket, "bid_emd_value", emd_s, rec, raw_ctx, 0.94 + conf_boost, notes=corr_note)
+                        elif re.search(r"\b(lakhs?|lacs?|crores?|crs?\.?)\b", ll, re.I):
+                            m_bare = re.search(r"^\s*([\d,]+(?:\.\d+)?)\s*$", val)
+                            if m_bare:
+                                m_hu = re.search(r"\b(lakhs?|lacs?|crores?|crs?\.?)\b", ll, re.I)
+                                if m_hu:
+                                    self._add_candidate(bucket, "bid_emd_value", f"Rs. {m_bare.group(1)} {m_hu.group(1)}", rec, raw_ctx, 0.94 + conf_boost, notes=corr_note)
 
                 if any(k in ll for k in ("estimated tender value", "estimated cost", "estimated value", "put to tender", "approximate value", "project cost", "grand total", "total estimated")) and not any(b in ll for b in ("turnover", "similar", "minimum project", "eligibility")):
                     cm = _CURRENCY_VALUE_RE.search(val)
@@ -557,7 +567,7 @@ class TenderExtractor:
 
             # 3. Inline prose EMD & Estimated Value (e.g., Page 15 of Tripura University: "An EMD/Bid Security of Rs. 5,00,000/- ...")
             for m_emd in re.finditer(
-                r"(?:EMD|Earnest\s+Money(?:\s+Deposit)?|Bid\s+Security)[^.\n]{0,70}?\b((?:Rs\.?|INR|₹)\s*[\d,]+(?:\.\d+)?(?:\s*/-)?(?:\s*(?:Lakh|Lakhs|Lac|Lacs|Crore|Crores))?(?:\s*\([^)]+\))?)",
+                r"(?:EMD|Earnest\s+Money(?:\s+Deposit)?|Bid\s+Security)[^\n]{0,120}?\b((?:Rs\.?|INR|₹)\s*[\d,]+(?:\.\d+)?(?:\s*/-)?(?:\s*(?:Lakh|Lakhs|Lac|Lacs|Crore|Crores))?(?:\s*\([^)]+\))?)",
                 txt,
                 re.I,
             ):
@@ -565,7 +575,7 @@ class TenderExtractor:
                 if "exemption" in snippet.lower() or "intimation" in snippet.lower():
                     continue
                 emd_s = m_emd.group(1).strip()
-                if re.fullmatch(r"(?:Rs\.?|INR|₹)\s*\d{1,2}", emd_s, re.I):
+                if re.fullmatch(r"(?:Rs\.?|INR|₹)\s*\d{1,2}(?:\.\d+)?", emd_s, re.I):
                     continue
                 self._add_candidate(bucket, "bid_emd_value", emd_s, rec, snippet, 0.91 + conf_boost, notes=corr_note)
 

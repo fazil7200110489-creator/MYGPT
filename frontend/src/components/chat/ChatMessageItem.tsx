@@ -1,6 +1,8 @@
 import React, { useState } from 'react'
 import { Copy, Check, Download, FileSpreadsheet, Eye, Sparkles, LayoutDashboard, ChevronDown, ChevronUp } from 'lucide-react'
 import { ComparisonCard } from './ComparisonCard'
+import { DocumentComparisonCard } from './DocumentComparisonCard'
+import { ReconciliationCard } from './ReconciliationCard'
 import { TenderExtractionCard } from './TenderExtractionCard'
 import { TenderIntelligenceCard } from './TenderIntelligenceCard'
 import { AnswerRenderer } from '../AnswerRenderer'
@@ -44,8 +46,19 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
     message.answer_type === 'tender_extraction' &&
     Boolean(message.structured_data?.tender_extraction)
 
-  const isComparison = !hasTenderIntelligence && !isTenderExtraction && (
-    message.answer_type === 'comparison' ||
+  const isReconciliation = !hasTenderIntelligence && !isTenderExtraction && (
+    Boolean(message.structured_data?.reconciliation_data) ||
+    Boolean(message.structured_data?.multi_calc_data) ||
+    message.answer_type === 'reconciliation'
+  )
+
+  const isDocumentComparison = !hasTenderIntelligence && !isTenderExtraction && !isReconciliation && (
+    Boolean(message.structured_data?.comparison_data) ||
+    Boolean(message.structured_data?.compared_documents) ||
+    (message.answer_type === 'comparison' && !message.structured_data?.total_differences)
+  )
+
+  const isPortalComparison = !hasTenderIntelligence && !isTenderExtraction && !isReconciliation && !isDocumentComparison && (
     Boolean(message.structured_data?.total_differences) ||
     (message.text.includes('Differences Found') && message.text.includes('Price Difference'))
   )
@@ -114,7 +127,18 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
           <div>
             <TenderExtractionCard extraction={message.structured_data.tender_extraction} />
           </div>
-        ) : isComparison ? (
+        ) : isReconciliation ? (
+          <div>
+            <ReconciliationCard
+              reconciliationData={message.structured_data?.reconciliation_data}
+              multiCalcData={message.structured_data?.multi_calc_data}
+            />
+          </div>
+        ) : isDocumentComparison ? (
+          <div>
+            <DocumentComparisonCard data={message.structured_data} content={sanitizedText} />
+          </div>
+        ) : isPortalComparison ? (
           <div>
             <ComparisonCard data={message.structured_data} content={message.text} />
           </div>

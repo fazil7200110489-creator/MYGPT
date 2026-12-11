@@ -79,9 +79,11 @@ async def start_tender_extraction(
         request_id=request_id,
     )
     tender_job_store.submit_extraction(job["job_id"], nas_path=nas_path, use_llm=use_llm)
-    logger.info(f"[TENDER_V1] Started job {job['job_id']} for '{filename}' ({len(content)} bytes)")
+    doc_ref = tender_job_store.get_doc_ref_for_job(job["job_id"]) or f"doc_{job['job_id']}"
+    logger.info(f"[TENDER_V1] Started job {job['job_id']} (doc_ref={doc_ref}) for '{filename}' ({len(content)} bytes)")
     return {
         "job_id": job["job_id"],
+        "document_ref": doc_ref,
         "status": "PROCESSING",
         "message": "Tender extraction started",
     }
@@ -138,8 +140,10 @@ async def get_tender_extraction_result(
             detail="Extraction result payload missing.",
         )
 
+    doc_ref = tender_job_store.get_doc_ref_for_job(job["job_id"]) or f"doc_{job['job_id']}"
     return {
         "job_id": job["job_id"],
+        "document_ref": doc_ref,
         "status": "COMPLETED",
         "tender_extraction": json.loads(result_raw),
     }

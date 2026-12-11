@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react'
 import { Sparkles, ChevronRight, X, Briefcase, FileText, Loader2 } from 'lucide-react'
 import { api } from '../services/api'
 import { ConversationSidebar, type Conversation } from './chat/ConversationSidebar'
-import { ChatInput } from './chat/ChatInput'
+import { ChatInput, type StagedFileStatus } from './chat/ChatInput'
 import { ChatMessageItem } from './chat/ChatMessageItem'
 import { FilePill } from './chat/FilePill'
 import { ExcelViewerModal } from './ExcelViewerModal'
@@ -13,6 +13,8 @@ interface AttachedDoc {
   filename: string
   file_type?: string
   document_type?: string
+  classification?: any
+  routing?: any
   size_kb?: number
   upload_time?: string
 }
@@ -41,8 +43,11 @@ export const CompanyAIChat: React.FC = () => {
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null)
   const [activeTaskType, setActiveTaskType] = useState<string>('chat_qa')
   const [stagedFiles, setStagedFiles] = useState<File[]>([])
+  const [stagedFileStatuses, setStagedFileStatuses] = useState<Record<string, StagedFileStatus>>({})
+  const [sessionDocs, setSessionDocs] = useState<AttachedDoc[]>([])
   const [activeDocId, setActiveDocId] = useState<string | null>(null)
   const [activeDocName, setActiveDocName] = useState<string | null>(null)
+  const [activeDocMeta, setActiveDocMeta] = useState<AttachedDoc | null>(null)
 
   // Modals
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -137,7 +142,10 @@ export const CompanyAIChat: React.FC = () => {
     setMessages([])
     setActiveDocId(null)
     setActiveDocName(null)
+    setActiveDocMeta(null)
+    setSessionDocs([])
     setStagedFiles([])
+    setStagedFileStatuses({})
     setInputValue('')
   }
 
@@ -165,22 +173,51 @@ export const CompanyAIChat: React.FC = () => {
     }
   }
 
-  // File staging
+  // File staging with duplicate prevention
   const handleAddFiles = (files: File[]) => {
-    setStagedFiles(prev => [...prev, ...files])
+    setStagedFiles(prev => {
+      const existing = new Set(prev.map(f => `${f.name}:${f.size}`))
+      const uniqueNew = files.filter(f => {
+        const key = `${f.name}:${f.size}`
+        if (existing.has(key)) return false
+        existing.add(key)
+        return true
+      })
+      return [...prev, ...uniqueNew]
+    })
   }
 
   const handleRemoveFile = (index: number) => {
-    setStagedFiles(prev => prev.filter((_, i) => i !== index))
+    setStagedFiles(prev => {
+      const target = prev[index]
+      if (target) {
+        const key = `${target.name}:${target.size}`
+        setStagedFileStatuses(s => {
+          const copy = { ...s }
+          delete copy[key]
+          return copy
+        })
+      }
+      return prev.filter((_, i) => i !== index)
+    })
   }
 
   // Upload staged files
-  const uploadStagedFiles = async (providedTaskId?: string): Promise<AttachedDoc[]> => {
-    if (stagedFiles.length === 0) return []
+  const uploadStagedFiles = async (providedTaskId?: string): Promise<{
+    succeeded: AttachedDoc[]
+    failed: Array<{ filename: string; error: string }>
+  }> => {
+    if (stagedFiles.length === 0) return { succeeded: [], failed: [] }
     const taskId = providedTaskId || `task_up_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`
     setActiveTaskId(taskId)
-    setActiveTaskType('tender_upload')
+    setActiveTaskType('document_upload')
     setIsUploading(true)
+
+    const initialStatuses: Record<string, StagedFileStatus> = {}
+    stagedFiles.forEach(f => {
+      initialStatuses[`${f.name}:${f.size}`] = { status: 'uploading' }
+    })
+    setStagedFileStatuses(initialStatuses)
 
     try {
       const res = await api.uploadMultipleCompanyDocuments(
@@ -191,26 +228,70 @@ export const CompanyAIChat: React.FC = () => {
         taskId
       )
 
-      if (res.success && Array.isArray(res.documents) && res.documents.length > 0) {
-        const newlyUploaded: AttachedDoc[] = res.documents.map((d: any) => ({
+      const rawDocs: any[] = Array.isArray(res.documents) ? res.documents : []
+      const succeeded: AttachedDoc[] = []
+      const failed: Array<{ filename: string; error: string }> = []
+
+      for (const d of rawDocs) {
+        if (d.success === false) {
+          failed.push({ filename: d.filename || 'file', error: d.error || 'Upload failed' })
+          continue
+        }
+        const fname = String(d.filename || 'document')
+        const ext = fname.includes('.') ? fname.slice(fname.lastIndexOf('.')) : ''
+        succeeded.push({
           id: d.doc_id || d.id,
-          filename: d.filename,
-          file_type: d.file_type || '.xlsx',
-          document_type: d.document_type || 'EXCEL',
+          filename: fname,
+          file_type: d.file_type || ext || '.pdf',
+          document_type: d.document_type || 'DOCUMENT',
+          classification: d.classification || null,
+          routing: d.routing || null,
           size_kb: Math.round(d.file_size ? d.file_size / 1024 : 24),
           upload_time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-        }))
+        })
+      }
 
-        const latest = newlyUploaded[newlyUploaded.length - 1]
+      if (succeeded.length > 0) {
+        const latest = succeeded[succeeded.length - 1]
+        setSessionDocs(prev => {
+          const map = new Map(prev.map(x => [x.id, x]))
+          succeeded.forEach(x => map.set(x.id, x))
+          return Array.from(map.values())
+        })
         setActiveDocId(latest.id)
         setActiveDocName(latest.filename)
-        setStagedFiles([])
-        return newlyUploaded
+        setActiveDocMeta(latest)
       }
-      return []
-    } catch (err) {
+
+      if (failed.length === 0) {
+        setStagedFiles([])
+        setStagedFileStatuses({})
+      } else {
+        // Keep only failed files staged so user sees individual errors
+        const failedNames = new Set(failed.map(f => f.filename))
+        setStagedFiles(prev => prev.filter(f => failedNames.has(f.name)))
+        const nextStatuses: Record<string, StagedFileStatus> = {}
+        stagedFiles.forEach(f => {
+          const errObj = failed.find(x => x.filename === f.name)
+          if (errObj) {
+            nextStatuses[`${f.name}:${f.size}`] = { status: 'error', error: errObj.error }
+          }
+        })
+        setStagedFileStatuses(nextStatuses)
+      }
+
+      return { succeeded, failed }
+    } catch (err: any) {
       console.error('Upload failed:', err)
-      return []
+      const errStatuses: Record<string, StagedFileStatus> = {}
+      stagedFiles.forEach(f => {
+        errStatuses[`${f.name}:${f.size}`] = { status: 'error', error: err?.message || 'Upload failed' }
+      })
+      setStagedFileStatuses(errStatuses)
+      return {
+        succeeded: [],
+        failed: stagedFiles.map(f => ({ filename: f.name, error: err?.message || 'Upload failed' }))
+      }
     } finally {
       setIsUploading(false)
     }
@@ -222,22 +303,75 @@ export const CompanyAIChat: React.FC = () => {
     if (!rawText && stagedFiles.length === 0) return
 
     const isUpload = stagedFiles.length > 0
-    const taskId = `task_${isUpload ? 'tender' : 'qa'}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`
+    const isExplicitTenderTrigger = /\b(ai tender consultant|25-field|extract all tender details)\b/i.test(rawText)
+    const taskId = `task_${isExplicitTenderTrigger ? 'tender' : isUpload ? 'upload' : 'qa'}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`
     setActiveTaskId(taskId)
-    setActiveTaskType(isUpload ? 'tender_consultant' : 'chat_qa')
+    setActiveTaskType(isExplicitTenderTrigger ? 'tender_consultant' : isUpload ? 'document_upload' : 'chat_qa')
 
     let userText = rawText
     let targetDocId = activeDocId
     if (stagedFiles.length > 0) {
-      const uploaded = await uploadStagedFiles(taskId)
-      if (uploaded.length > 0) {
-        const latest = uploaded[uploaded.length - 1]
+      const { succeeded, failed } = await uploadStagedFiles(taskId)
+      if (succeeded.length > 0) {
+        const latest = succeeded[succeeded.length - 1]
         targetDocId = latest.id
         setActiveDocId(latest.id)
         setActiveDocName(latest.filename)
+
+        // If user only uploaded file(s) without typing a question, show classification summary directly without duplicate chat processing
+        if (!userText) {
+          const uploadUserMsg: ChatMessage = {
+            id: 'usr_' + Date.now(),
+            sender: 'user',
+            text: `Uploaded ${succeeded.map(u => u.filename).join(', ')}`,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          }
+          let summaryText = ''
+          if (succeeded.length === 1) {
+            const rawType = String(latest.classification?.document_type || latest.document_type || 'general_document').toLowerCase()
+            const detectedType = rawType.replace(/_/g, ' ')
+            const actionLabel = rawType === 'tender'
+              ? (latest.routing?.action_label || 'Analyze Tender')
+              : 'Ask questions, summarize, extract details, or export to Excel'
+            const evList: string[] = Array.isArray(latest.classification?.supporting_evidence) ? latest.classification.supporting_evidence : []
+            const evLine = evList.length > 0 ? `\n- **Supporting evidence:** ${evList.slice(0, 4).join(', ')}` : ''
+            summaryText = `**Document uploaded:** \`${latest.filename}\`\n- **Detected type:** ${detectedType}${evLine}\n- **Available action:** ${actionLabel}`
+          } else {
+            const lines = succeeded.map((u, idx) => {
+              const dt = String(u.classification?.document_type || u.document_type || 'general_document').replace(/_/g, ' ')
+              return `${idx + 1}. \`${u.filename}\` — **${dt}**`
+            })
+            summaryText = `**Uploaded ${succeeded.length} documents:**\n${lines.join('\n')}\n\nYou can ask me to compare them, summarize each, extract details, or export to Excel.`
+          }
+          if (failed.length > 0) {
+            summaryText += `\n\n**Failed uploads (${failed.length}):**\n` + failed.map(f => `- \`${f.filename}\`: ${f.error}`).join('\n')
+          }
+          const uploadAsstMsg: ChatMessage = {
+            id: 'asst_' + (Date.now() + 1),
+            sender: 'assistant',
+            text: summaryText,
+            answer_type: 'text',
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          }
+          setMessages(prev => [...prev, uploadUserMsg, uploadAsstMsg])
+          setActiveTaskId(null)
+          loadConversations()
+          return
+        }
+      } else if (!userText) {
+        const errMsg: ChatMessage = {
+          id: 'err_' + Date.now(),
+          sender: 'assistant',
+          text: `Upload failed:\n` + failed.map(f => `- \`${f.filename}\`: ${f.error}`).join('\n'),
+          answer_type: 'error',
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        }
+        setMessages(prev => [...prev, errMsg])
+        setActiveTaskId(null)
+        return
       }
-      if (!userText) {
-        userText = `Uploaded ${uploaded.map(u => u.filename).join(', ')}`
+      if (!userText && succeeded.length > 0) {
+        userText = `Uploaded ${succeeded.map(u => u.filename).join(', ')}`
       }
     }
 
@@ -336,9 +470,12 @@ export const CompanyAIChat: React.FC = () => {
             {activeDocName && (
               <FilePill
                 filename={activeDocName}
+                fileType={activeDocMeta?.file_type || (activeDocName.includes('.') ? activeDocName.slice(activeDocName.lastIndexOf('.')) : '')}
+                documentType={String(activeDocMeta?.classification?.document_type || activeDocMeta?.document_type || 'DOCUMENT')}
                 onClear={() => {
                   setActiveDocName(null)
                   setActiveDocId(null)
+                  setActiveDocMeta(null)
                 }}
                 onInspect={() => {
                   if (activeDocId) {
@@ -349,6 +486,65 @@ export const CompanyAIChat: React.FC = () => {
             )}
           </div>
         </header>
+
+        {/* Detected Document Type & Routing Banner (Phase 5) */}
+        {activeDocMeta && activeDocMeta.classification && (
+          <div className="bg-slate-50 border-b border-slate-200 px-4 md:px-8 py-2.5">
+            <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex flex-wrap items-center gap-2 text-slate-700">
+                <FileText className="w-4 h-4 text-blue-600 shrink-0" />
+                <span>
+                  Document uploaded: <strong>{activeDocMeta.filename}</strong>
+                </span>
+                <span className="px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 font-semibold capitalize">
+                  Detected type: {String(activeDocMeta.classification.document_type || activeDocMeta.document_type || 'unknown').replace(/_/g, ' ')}
+                </span>
+                {Array.isArray(activeDocMeta.classification.supporting_evidence) &&
+                  activeDocMeta.classification.supporting_evidence.slice(0, 3).map((ev: string, i: number) => (
+                    <span key={i} className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-600 text-[11px]">
+                      {ev}
+                    </span>
+                  ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {activeDocMeta.routing?.requires_confirmation ? (
+                  <>
+                    <span className="text-amber-700 font-medium">Confirm type:</span>
+                    {['tender', 'invoice', 'purchase_order', 'resume', 'general_document'].map(t => (
+                      <button
+                        key={t}
+                        onClick={async () => {
+                          try {
+                            const upd = await api.confirmDocumentType(activeDocMeta.id, t)
+                            setActiveDocMeta(prev =>
+                              prev ? { ...prev, document_type: upd.document_type, classification: upd.classification, routing: upd.routing } : prev
+                            )
+                          } catch (e) {
+                            console.error(e)
+                          }
+                        }}
+                        className="px-2 py-1 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-medium capitalize"
+                      >
+                        {t.replace(/_/g, ' ')}
+                      </button>
+                    ))}
+                  </>
+                ) : activeDocMeta.classification.document_type === 'tender' ? (
+                  <button
+                    onClick={() => handleSendMessage('Evaluate this tender as an AI Tender Consultant and generate complete bid strategy')}
+                    className="px-3 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white font-semibold"
+                  >
+                    Analyze Tender
+                  </button>
+                ) : (
+                  <span className="text-slate-600 font-medium">
+                    Ready: Ask questions, summarize, extract details, or export to Excel
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Message Feed Area */}
         <div className="flex-1 overflow-y-auto px-4 md:px-8 py-6">
@@ -462,7 +658,7 @@ export const CompanyAIChat: React.FC = () => {
                   <div className="flex items-center gap-3 py-2.5 px-4 rounded-xl bg-slate-50/90 border border-slate-200/80 text-slate-700 text-xs shadow-2xs backdrop-blur-xs">
                     <Loader2 className="w-4 h-4 text-blue-600 animate-spin" />
                     <span className="font-semibold text-slate-800">
-                      {isUploading ? 'Receiving tender document...' : 'Consulting tender intelligence...'}
+                      {isUploading ? 'Uploading document...' : 'Processing your request...'}
                     </span>
                   </div>
                 )}
@@ -474,27 +670,69 @@ export const CompanyAIChat: React.FC = () => {
         </div>
 
         {/* Quick Action Pill Bar for Active Document */}
-        {activeDocName && (
-          <div className="max-w-4xl mx-auto px-4 pb-2 flex flex-wrap items-center gap-2">
-            <span className="text-[11px] text-slate-500 font-medium">Document Actions:</span>
-            <button
-              onClick={() => handleSendMessage('Evaluate this tender as an AI Tender Consultant and generate complete bid strategy')}
-              disabled={isLoading || isUploading}
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 hover:border-indigo-300 transition-colors shadow-2xs disabled:opacity-50"
-            >
-              <Briefcase className="w-3.5 h-3.5 text-indigo-600" />
-              <span>AI Tender Consultant</span>
-            </button>
-            <button
-              onClick={() => handleSendMessage('Extract all tender details')}
-              disabled={isLoading || isUploading}
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200 transition-colors shadow-2xs disabled:opacity-50"
-            >
-              <FileText className="w-3.5 h-3.5 text-slate-500" />
-              <span>25-Field Extraction</span>
-            </button>
-          </div>
-        )}
+        {activeDocName && (() => {
+          const activeDType = String(activeDocMeta?.classification?.document_type || activeDocMeta?.document_type || '').toLowerCase()
+          const showTenderActions = !activeDType || activeDType === 'tender'
+          return (
+            <div className="max-w-4xl mx-auto px-4 pb-2 flex flex-wrap items-center gap-2">
+              <span className="text-[11px] text-slate-500 font-medium">Document Actions:</span>
+              {showTenderActions ? (
+                <>
+                  <button
+                    onClick={() => handleSendMessage('Evaluate this tender as an AI Tender Consultant and generate complete bid strategy')}
+                    disabled={isLoading || isUploading}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 hover:border-indigo-300 transition-colors shadow-2xs disabled:opacity-50"
+                  >
+                    <Briefcase className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>AI Tender Consultant</span>
+                  </button>
+                  <button
+                    onClick={() => handleSendMessage('Extract all tender details')}
+                    disabled={isLoading || isUploading}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200 transition-colors shadow-2xs disabled:opacity-50"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-slate-500" />
+                    <span>25-Field Extraction</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    onClick={() => handleSendMessage('Summarize this document')}
+                    disabled={isLoading || isUploading}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 transition-colors shadow-2xs disabled:opacity-50"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-blue-600" />
+                    <span>Summarize</span>
+                  </button>
+                  <button
+                    onClick={() => handleSendMessage('Extract key details from this document')}
+                    disabled={isLoading || isUploading}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200 transition-colors shadow-2xs disabled:opacity-50"
+                  >
+                    <span>Extract Key Details</span>
+                  </button>
+                  <button
+                    onClick={() => handleSendMessage('Create an Excel file from this document')}
+                    disabled={isLoading || isUploading}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors shadow-2xs disabled:opacity-50"
+                  >
+                    <span>Export to Excel</span>
+                  </button>
+                  {sessionDocs.length >= 2 && (
+                    <button
+                      onClick={() => handleSendMessage(`Compare all ${sessionDocs.length} uploaded documents`)}
+                      disabled={isLoading || isUploading}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition-colors shadow-2xs disabled:opacity-50"
+                    >
+                      <span>Compare ({sessionDocs.length})</span>
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          )
+        })()}
 
         {/* Floating Chat Input at Bottom */}
         <ChatInput
@@ -504,6 +742,7 @@ export const CompanyAIChat: React.FC = () => {
           isLoading={isLoading}
           isUploading={isUploading}
           stagedFiles={stagedFiles}
+          stagedFileStatuses={stagedFileStatuses}
           onAddFiles={handleAddFiles}
           onRemoveFile={handleRemoveFile}
         />

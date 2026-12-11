@@ -58,7 +58,7 @@ BINARY_EXTENSIONS = {
     ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".xlsm", ".pptx", ".ppt",
     ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".webp", ".gif",
 }
-_PARSE_CACHE_VERSION = "v8"
+_PARSE_CACHE_VERSION = "v10"
 _PARSE_CACHE_DIR = os.path.join("data", "cache", "parsed")
 
 
@@ -308,6 +308,12 @@ class DocumentParser:
                 entry["extraction_status"] = p["extraction_status"]
             if p.get("has_images") is not None:
                 entry["has_images"] = p["has_images"]
+            if p.get("is_blank_form") is not None:
+                entry["is_blank_form"] = p["is_blank_form"]
+            if p.get("table_markdown"):
+                entry["table_markdown"] = p["table_markdown"]
+            if p.get("ocr_text"):
+                entry["ocr_text"] = p["ocr_text"]
             cleaned_pages.append(entry)
 
         if cleaned_pages:
@@ -490,23 +496,63 @@ class DocumentParser:
             # Table Header & Continuation Detection
             is_continuation = False
             first_row = clean_rows[0]
+            norm_first = [re.sub(r"\s+", " ", c).strip().lower() for c in first_row]
+            norm_prev = [re.sub(r"\s+", " ", c).strip().lower() for c in (prev_headers or [])]
+            is_repeated_header = bool(prev_headers and len(prev_headers) == col_count and norm_first == norm_prev)
             looks_like_data = bool(
-                re.match(r"^\d+$", first_row[0])
+                re.match(r"^\d+(?:\.\d+)?\s*\.?$", first_row[0])
                 or any(k in first_row[0].lower() for k in ("rs.", "inr", "lakh", "crore", "%"))
             )
+            compact_prev = [h for h in (prev_headers or []) if h and not h.startswith("Col ")]
 
-            if looks_like_data and prev_headers and len(prev_headers) == col_count:
-                headers = list(prev_headers)
-                data_rows = clean_rows
+            if is_repeated_header:
+                headers = list(prev_headers)  # type: ignore[arg-type]
+                raw_data_rows = clean_rows[1:]
                 is_continuation = True
+            elif looks_like_data and prev_headers and len(prev_headers) == col_count:
+                headers = list(prev_headers)
+                raw_data_rows = clean_rows
+                is_continuation = True
+            elif looks_like_data and compact_prev and len(compact_prev) == col_count:
+                headers = list(compact_prev)
+                latest_headers = headers
+                raw_data_rows = clean_rows
+                is_continuation = True
+            elif looks_like_data:
+                headers = [f"Col {j+1}" for j in range(col_count)]
+                raw_data_rows = clean_rows
             elif len(clean_rows) >= 2:
                 headers = first_row
-                data_rows = clean_rows[1:]
+                raw_data_rows = clean_rows[1:]
                 latest_headers = headers
             else:
                 headers = [f"Col {j+1}" for j in range(col_count)]
-                data_rows = clean_rows
+                raw_data_rows = clean_rows
                 latest_headers = headers
+
+            # Merge wrapped continuation rows (empty leading cell with 1-2 text cells in >=3-col tables)
+            data_rows: List[List[str]] = []
+            for dr in raw_data_rows:
+                non_empty_indices = [idx_c for idx_c, val in enumerate(dr) if val]
+                if (
+                    data_rows
+                    and col_count >= 3
+                    and not dr[0]
+                    and 1 <= len(non_empty_indices) <= 2
+                    and all(not re.fullmatch(r"[\d,./\-]+", dr[idx_c]) for idx_c in non_empty_indices)
+                ):
+                    for idx_c in non_empty_indices:
+                        prev_val = data_rows[-1][idx_c]
+                        data_rows[-1][idx_c] = f"{prev_val} {dr[idx_c]}".strip() if prev_val else dr[idx_c]
+                else:
+                    data_rows.append(dr)
+
+            # Extract unit hints from column headers (e.g., "EMD (Rs. in Lakhs)" -> "Lakhs")
+            header_units: Dict[str, str] = {}
+            for h in headers:
+                m_u = re.search(r"\b(lakhs?|lacs?|crores?|crs?\.?|thousands?|nos\.?|units?|pcs|sets?|months?|years?|days?|%)\b", h, re.I)
+                if m_u:
+                    header_units[h] = m_u.group(1)
 
             # Title extraction: look at preceding lines
             table_title = None
@@ -548,6 +594,7 @@ class DocumentParser:
                 "markdown": markdown_table,
                 "plain_text": plain_text_table,
                 "is_continuation": is_continuation,
+                "header_units": header_units,
             })
 
         return "\n\n".join(formatted_tables), structured_tables, latest_headers
@@ -615,12 +662,16 @@ class DocumentParser:
                         timings["pdf_table_ms"] += (time.time() - t_tbl_start) * 1000.0
                         table_pages_scanned += 1
 
-                    # Optional pymupdf4llm enrichment only on early Key/Critical Dates pages when PyMuPDF tables are absent or fragmented
+                    # Optional pymupdf4llm enrichment on early Key/Critical Dates pages OR fragmented BOQ/Schedule pages
                     llm_md_tables = ""
-                    if pymupdf4llm is not None and idx <= 8 and (
+                    is_early_dates = idx <= 8 and (
                         any(k in nt_lower for k in ("key dates", "critical dates", "important dates"))
                         or (idx <= 2 and not page_tables)
-                    ):
+                    )
+                    is_fragmented_boq = any(
+                        k in nt_lower for k in ("bill of quantities", "schedule of requirements", "price schedule", "boq")
+                    ) and (not page_tables or all(t.get("row_count", 0) <= 1 for t in page_tables))
+                    if pymupdf4llm is not None and (is_early_dates or is_fragmented_boq):
                         try:
                             md_page = pymupdf4llm.to_markdown(doc, pages=[idx - 1])
                             md_tbl_lines = [ln for ln in md_page.splitlines() if ln.strip().startswith("|")]
@@ -653,6 +704,10 @@ class DocumentParser:
                         status = "EMPTY_PAGE"
                         unreadable_reason = "Page contains no digital text, images, or tables."
 
+                    is_blank_form = bool(
+                        re.search(r"\b(?:signature\s+of\s+(?:the\s+)?bidder|authorized\s+signatory|seal\s+(?:&|and)\s+signature|i/we\s+hereby\s+declare)\b", nt_lower)
+                        and ("_____" in native_text or "place:" in nt_lower or "format" in nt_lower[:200] or "annexure" in nt_lower[:200])
+                    )
                     pages.append({
                         "page_number": idx,
                         "text": combined,
@@ -663,6 +718,7 @@ class DocumentParser:
                         "headings": headings,
                         "is_ocr": False,
                         "has_images": has_images,
+                        "is_blank_form": is_blank_form,
                         "extraction_method": "pymupdf4llm_table" if llm_md_tables else ("pymupdf_text_table" if page_tables else "pymupdf_text"),
                         "extraction_status": status,
                         "unreadable_reason": unreadable_reason,

@@ -124,7 +124,13 @@ class EligibilityCondition(BaseModel):
     source_page: int
     source_file: str
     document_id: Optional[str] = None
+    responsible_party: str = "Unspecified"  # SI | Transporter | OEM | Authority | Consortium | Unspecified | NEEDS_REVIEW
     classification: str = EvidenceClassification.TENDER_REQUIREMENT.value
+    requirement_type: str = "mandatory"  # mandatory | conditional | optional | exemption | relaxation
+    verification_status: str = "VERIFIED"  # VERIFIED | INFERRED | NOT SPECIFIED | CONFLICTING | UNREADABLE
+    section_heading: Optional[str] = None
+    conditions_or_exceptions: Optional[str] = None
+    numeric_value: Optional[str] = None
 
 
 class EligibilityAnalysis(BaseModel):
@@ -146,8 +152,13 @@ class EligibilityAnalysis(BaseModel):
     company_registration_requirements: Optional[str] = None
     gst_and_pan_requirements: Optional[str] = None
     oem_authorization_mandatory: bool = False
+    oem_authorization_status: str = "NOT SPECIFIED"  # mandatory | conditional | optional | NOT SPECIFIED
+    oem_authorization_details: Optional[str] = None
     consortium_joint_venture_allowed: Optional[str] = None
     conditions: List[EligibilityCondition] = Field(default_factory=list)
+    startup_msme_exemptions: List[Dict[str, Any]] = Field(default_factory=list)
+    verification_status: str = "VERIFIED"
+    field_statuses: Dict[str, str] = Field(default_factory=dict)
     summary_assessment: str = Field(default="")
 
 
@@ -163,6 +174,7 @@ class TechnicalScopeItem(BaseModel):
     source_page: int
     source_file: str
     document_id: Optional[str] = None
+    responsible_party: str = "Unspecified"  # SI | Transporter | OEM | Authority | Unspecified
 
 
 class TechnicalScopeAnalysis(BaseModel):
@@ -201,6 +213,7 @@ class TechnicalSpecificationItem(BaseModel):
     source_page: int
     source_file: str
     document_id: Optional[str] = None
+    responsible_party: str = "Unspecified"  # SI | Transporter | OEM | Authority | Unspecified
 
 
 class TechnicalSpecificationAnalysis(BaseModel):
@@ -224,7 +237,13 @@ class OEMRequirementItem(BaseModel):
     source_page: int
     source_file: str
     document_id: Optional[str] = None
+    responsible_party: str = "Unspecified"  # SI | Transporter | OEM | Authority | Consortium | Unspecified | NEEDS_REVIEW
     classification: str = EvidenceClassification.TENDER_REQUIREMENT.value
+    requirement_type: str = "mandatory"  # mandatory | conditional | optional | exemption | relaxation
+    verification_status: str = "VERIFIED"  # VERIFIED | INFERRED | NOT SPECIFIED | CONFLICTING | UNREADABLE
+    section_heading: Optional[str] = None
+    conditions_or_exceptions: Optional[str] = None
+    numeric_value: Optional[str] = None
 
 
 class OEMRequirementAnalysis(BaseModel):
@@ -353,6 +372,7 @@ class ContractualClauseItem(BaseModel):
     source_page: int
     source_file: str
     document_id: Optional[str] = None
+    responsible_party: str = "Unspecified"  # SI | Transporter | OEM | Authority | Unspecified
 
 
 class ContractualLegalAnalysis(BaseModel):
@@ -381,6 +401,7 @@ class RiskContradictionItem(BaseModel):
     source_page: int
     source_file: str
     document_id: Optional[str] = None
+    responsible_party: str = "Unspecified"  # SI | Transporter | OEM | Authority | Unspecified
     why_it_matters: str
     potential_impact: str
     recommended_action: str
@@ -503,3 +524,12 @@ class TenderConsultantReport(BaseModel):
     stages_invoking_gemma: List[str] = Field(default_factory=list)
     elapsed_seconds: float = 0.0
     processing_latency_breakdown: Dict[str, float] = Field(default_factory=dict)
+
+    # Backward-compatible enriched consultant structures & dynamic UI selection
+    coverage_register: List[Dict[str, Any]] = Field(default_factory=list)
+    evaluation_award: Dict[str, Any] = Field(default_factory=dict)
+    submission_checklist: List[Dict[str, Any]] = Field(default_factory=list)
+    responsibility_split: Dict[str, List[str]] = Field(default_factory=dict)
+    financial_exposure_summary: Dict[str, Any] = Field(default_factory=dict)
+    structured_contradictions: List[Dict[str, Any]] = Field(default_factory=list)
+    dynamic_ui_blocks: List[Dict[str, Any]] = Field(default_factory=list)

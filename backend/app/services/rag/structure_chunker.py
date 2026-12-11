@@ -25,6 +25,16 @@ class TenderChunk(BaseModel):
     section_heading: Optional[str] = Field(
         default=None, description="Enclosing tender section or heading"
     )
+    section_type: str = Field(
+        default="CUSTOM_UNCLASSIFIED", description="Standardized TenderStructureEngine section type"
+    )
+    is_toc: bool = Field(default=False, description="True if chunk originates from a Table of Contents page")
+    is_portal_instruction: bool = Field(
+        default=False, description="True if chunk originates from e-tendering portal help instructions"
+    )
+    is_exemption: bool = Field(
+        default=False, description="True if chunk originates from Startup/MSE exemption annexures"
+    )
     clause_number: Optional[str] = Field(
         default=None, description="Clause or sub-clause number (e.g. 1.1, 4.2.3)"
     )
@@ -112,9 +122,14 @@ class StructureAwareChunker:
 
             # Update running section/clause from verified section tree
             sec_node = structure_index.get_section_for_page(page_num) if structure_index else None
+            current_section_type = "CUSTOM_UNCLASSIFIED"
+            is_toc_pg = bool(structure_index and structure_index.is_toc_page(page_num))
+            is_portal_pg = bool(structure_index and structure_index.is_portal_instruction_page(page_num))
+            is_exemption_pg = bool(structure_index and page_num in getattr(structure_index, "exemption_pages", []))
             if sec_node:
                 current_section = sec_node.original_section_name
                 current_clause = sec_node.clause_number
+                current_section_type = sec_node.standard_section_name.value
             elif page_headings:
                 h0 = page_headings[0]
                 if h0.get("title"):
@@ -178,6 +193,10 @@ class StructureAwareChunker:
                         page_number=page_num,
                         content_type="table",
                         section_heading=current_section,
+                        section_type=current_section_type,
+                        is_toc=is_toc_pg,
+                        is_portal_instruction=is_portal_pg,
+                        is_exemption=is_exemption_pg,
                         clause_number=current_clause,
                         table_title=title,
                         table_headers=headers,
@@ -224,6 +243,10 @@ class StructureAwareChunker:
                                 current_section,
                                 current_clause,
                                 seen_content_hashes,
+                                section_type=current_section_type,
+                                is_toc=is_toc_pg,
+                                is_portal_instruction=is_portal_pg,
+                                is_exemption=is_exemption_pg,
                             )
                         active_buf = []
                         active_buf_len = 0
@@ -248,6 +271,10 @@ class StructureAwareChunker:
                                 current_section,
                                 current_clause,
                                 seen_content_hashes,
+                                section_type=current_section_type,
+                                is_toc=is_toc_pg,
+                                is_portal_instruction=is_portal_pg,
+                                is_exemption=is_exemption_pg,
                             )
                     # If single paragraph is oversized, slice with overlap
                     if len(para) > self.max_chunk_chars:
@@ -261,6 +288,10 @@ class StructureAwareChunker:
                             current_section,
                             current_clause,
                             seen_content_hashes,
+                            section_type=current_section_type,
+                            is_toc=is_toc_pg,
+                            is_portal_instruction=is_portal_pg,
+                            is_exemption=is_exemption_pg,
                         )
                         active_buf = []
                         active_buf_len = 0
@@ -282,6 +313,10 @@ class StructureAwareChunker:
                         current_section,
                         current_clause,
                         seen_content_hashes,
+                        section_type=current_section_type,
+                        is_toc=is_toc_pg,
+                        is_portal_instruction=is_portal_pg,
+                        is_exemption=is_exemption_pg,
                     )
 
         # -------------------------------------------------------------
@@ -310,6 +345,10 @@ class StructureAwareChunker:
         section_heading: str,
         clause_number: Optional[str],
         seen_hashes: set,
+        section_type: str = "CUSTOM_UNCLASSIFIED",
+        is_toc: bool = False,
+        is_portal_instruction: bool = False,
+        is_exemption: bool = False,
     ) -> None:
         """Helper to create and append a deduplicated text chunk."""
         digest = hashlib.md5(text.encode("utf-8")).hexdigest()
@@ -348,6 +387,10 @@ class StructureAwareChunker:
             page_number=page_num,
             content_type=content_type,
             section_heading=section_heading,
+            section_type=section_type,
+            is_toc=is_toc,
+            is_portal_instruction=is_portal_instruction,
+            is_exemption=is_exemption,
             clause_number=clause_number,
             text=prefixed_text,
             raw_content=text,
@@ -367,6 +410,10 @@ class StructureAwareChunker:
         section_heading: str,
         clause_number: Optional[str],
         seen_hashes: set,
+        section_type: str = "CUSTOM_UNCLASSIFIED",
+        is_toc: bool = False,
+        is_portal_instruction: bool = False,
+        is_exemption: bool = False,
     ) -> None:
         """Slices oversized paragraph into overlapping segments without losing context."""
         step = self.max_chunk_chars - self.chunk_overlap_chars
@@ -383,6 +430,10 @@ class StructureAwareChunker:
                     section_heading,
                     clause_number,
                     seen_hashes,
+                    section_type=section_type,
+                    is_toc=is_toc,
+                    is_portal_instruction=is_portal_instruction,
+                    is_exemption=is_exemption,
                 )
 
 

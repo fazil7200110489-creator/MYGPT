@@ -326,3 +326,122 @@ Return ONLY a valid, compact JSON object matching this schema (do not wrap in ma
 """
 
 
+# ---------------------------------------------------------------------------
+# Phase B: Evidence-Driven Eligibility & Qualification Extraction Prompt
+# ---------------------------------------------------------------------------
+
+ELIGIBILITY_STRUCTURED_EXTRACTION_PROMPT = """\
+You are a Senior Tender Compliance Analyst. Extract ONLY verified Eligibility & Qualification facts from the tender evidence below.
+
+STRICT RULES:
+1. Base every field strictly on the provided evidence. Never invent numbers, years, or conditions.
+2. Distinguish MINIMUM bidder requirements from MAXIMUM caps or Startup/MSME EXEMPTIONS (e.g. "annual turnover not exceeding INR 25 crore" for Startups is an exemption threshold, NOT a bidder minimum turnover).
+3. Identify the applicable party ("Main Bidder", "OEM", "Consortium", "Startup / MSE", "Subcontractor").
+4. Classify each item as "mandatory", "conditional", "optional", or "exemption".
+5. If a requirement is not present in the evidence, set its status to "NOT SPECIFIED" and value to null.
+6. Cite the exact 1-based source_page and a short verbatim quote from the evidence.
+
+EVIDENCE:
+{evidence_text}
+
+Return ONLY valid compact JSON (no markdown fences):
+{{
+  "annual_turnover": {{"value": "<exact requirement or null>", "party": "Main Bidder", "min_or_max": "minimum", "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT SPECIFIED"}},
+  "similar_work_experience": {{"value": "<concise requirement or null>", "years": "<e.g. 3 years or null>", "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT SPECIFIED"}},
+  "non_blacklisting": {{"required": true, "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT SPECIFIED"}},
+  "oem_authorization": {{"status_label": "mandatory|conditional|optional|NOT SPECIFIED", "source_page": 0, "quote": "<short quote>"}},
+  "consortium_jv": {{"status_label": "allowed|not_allowed|conditional|NOT SPECIFIED", "source_page": 0, "quote": "<short quote>"}},
+  "startup_msme_exemptions": [
+    {{"description": "<exemption/relaxation>", "threshold": "<e.g. turnover not exceeding INR 25 crore>", "source_page": 0, "quote": "<short quote>"}}
+  ]
+}}
+"""
+
+
+# ---------------------------------------------------------------------------
+# Phase B/C: Universal Evidence-First Dimension Extraction Prompts (Stage D)
+# ---------------------------------------------------------------------------
+
+OVERVIEW_TIMELINE_EXTRACTION_PROMPT = """\
+You are a Senior Tender Analyst. Extract ONLY verified Overview & Timeline facts from the tender evidence below.
+
+STRICT RULES:
+1. Base every field strictly on the provided evidence. Never invent dates, amounts, or durations.
+2. Distinguish date roles carefully:
+   - NIT/IFB issue or publication date is NOT the bid submission deadline.
+   - Pre-bid query deadline (e.g. "within 4 days of floating of inquiry") is NOT the delivery period.
+   - Distinguish contract/empanelment duration from equipment delivery/installation period.
+3. Distinguish EMD (Bid Security) from Tender Fee / Processing Fee / Empanelment Fee.
+4. Do NOT mistake portal instructions or annexure headings for the tender title.
+5. If a field is absent, set status to "NOT_FOUND" and value to null.
+
+EVIDENCE:
+{evidence_text}
+
+Return ONLY valid compact JSON (no markdown fences):
+{{
+  "tender_title": {{"value": "<official tender/project title or null>", "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT_FOUND"}},
+  "tender_reference_number": {{"value": "<ref no or null>", "source_page": 0, "status": "VERIFIED|NOT_FOUND"}},
+  "authority": {{"value": "<issuing organization or null>", "source_page": 0, "status": "VERIFIED|NOT_FOUND"}},
+  "submission_deadline": {{"value": "<closing date/time or null>", "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT_FOUND"}},
+  "technical_bid_opening_date": {{"value": "<opening date or null>", "source_page": 0, "status": "VERIFIED|NOT_FOUND"}},
+  "emd_value": {{"value": "<EMD amount or null>", "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT_FOUND"}},
+  "tender_fee": {{"value": "<tender/processing fee or null>", "source_page": 0, "status": "VERIFIED|NOT_FOUND"}},
+  "delivery_period": {{"value": "<supply/installation period or null>", "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT_FOUND"}},
+  "contract_duration": {{"value": "<contract/empanelment duration or null>", "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT_FOUND"}},
+  "warranty_period": {{"value": "<warranty duration or null>", "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT_FOUND"}}
+}}
+"""
+
+
+COMMERCIAL_LEGAL_EXTRACTION_PROMPT = """\
+You are a Senior Tender Contracts & Commercial Analyst. Extract ONLY verified Commercial & Legal terms from the evidence below.
+
+STRICT RULES:
+1. Base every field strictly on the provided evidence. Never invent percentages (such as 5% or 10%), payment splits, or legal terms.
+2. Distinguish EMD, Security Deposit, Performance Bank Guarantee (PBG / CPG), and Retention Money.
+3. Distinguish Warranty Period from post-warranty AMC.
+4. Use actual GCC/SCC clause bodies when provided, NOT Table of Contents pointers.
+5. If a term is absent or only referenced without body text, set status to "NOT_FOUND" or "CLARIFICATION_REQUIRED".
+
+EVIDENCE:
+{evidence_text}
+
+Return ONLY valid compact JSON (no markdown fences):
+{{
+  "performance_security_pbg": {{"value": "<exact PBG/CPG % and terms or null>", "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT_FOUND|CLARIFICATION_REQUIRED"}},
+  "security_deposit": {{"value": "<exact security deposit or null>", "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT_FOUND"}},
+  "payment_terms": {{"value": "<exact payment milestones/terms or null>", "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT_FOUND"}},
+  "liquidated_damages": {{"value": "<exact LD rate/cap or null>", "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT_FOUND"}},
+  "warranty_terms": {{"value": "<exact warranty duration/terms or null>", "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT_FOUND"}},
+  "dispute_resolution": {{"value": "<arbitration/jurisdiction venue or null>", "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT_FOUND"}},
+  "bid_validity": {{"value": "<bid validity days or null>", "source_page": 0, "quote": "<short quote>", "status": "VERIFIED|NOT_FOUND"}}
+}}
+"""
+
+
+SPECS_SCOPE_EXTRACTION_PROMPT = """\
+You are a Senior Technical Tender Analyst. Summarize ONLY verified Technical Scope & BOQ/Specification facts from the evidence below.
+
+STRICT RULES:
+1. Never treat portal upload instructions, URLs, or GCC/ITB clause headings as BOQ items.
+2. Distinguish actual BOQ line items (with quantities/units) from narrative scope or technical specification parameters.
+3. If the tender is an Empanelment or Service RfP without a conventional item-quantity BOQ, state has_conventional_boq: false.
+4. Cite exact source pages.
+
+EVIDENCE:
+{evidence_text}
+
+Return ONLY valid compact JSON (no markdown fences):
+{{
+  "has_conventional_boq": true,
+  "scope_summary": "<concise 2-3 sentence scope summary grounded in evidence>",
+  "warranty_and_amc": "<exact warranty/AMC obligations or NOT_FOUND>",
+  "testing_and_commissioning": "<exact testing/commissioning obligations or NOT_FOUND>",
+  "training_and_handover": "<exact training/handover obligations or NOT_FOUND>"
+}}
+"""
+
+
+
+

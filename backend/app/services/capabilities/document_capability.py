@@ -15,6 +15,7 @@ from backend.app.schemas.capability import CapabilityEnum, CapabilityResult, Tas
 from backend.app.services.capabilities.base_capability import BaseCapability
 from backend.app.services.document_manager import document_manager
 from backend.app.services.document_parser import document_parser
+from backend.app.services.processing_progress_tracker import processing_progress_tracker
 from backend.app.services.llm.answer_model_service import answer_model_service
 from backend.app.services.tender.tender_extractor import (
     format_tender_extraction_markdown,
@@ -165,7 +166,7 @@ class DocumentCapability(BaseCapability):
     def _is_consultant_trigger(self, query: str) -> bool:
         q = (query or "").strip().lower()
         if not q or q.startswith("uploaded "):
-            return True
+            return False
         return any(
             phrase in q
             for phrase in (
@@ -173,8 +174,8 @@ class DocumentCapability(BaseCapability):
                 "consultant report", "bid strategy", "evaluate tender", "evaluate this tender",
                 "tender evaluation", "eligibility analysis", "risk analysis", "risk and contradiction",
                 "compliance matrix", "action roadmap", "tender intelligence", "tender dossier",
-                "analyze this tender", "analyse this tender", "tender summary", "briefing",
-                "executive briefing", "summarize", "summary", "overview", "review this tender",
+                "analyze this tender", "analyse this tender", "tender summary",
+                "executive briefing", "review this tender", "11-dimension", "11 dimension",
             )
         )
 
@@ -216,6 +217,52 @@ class DocumentCapability(BaseCapability):
             )
 
         try:
+            primary_doc = docs[0]
+            filename = str(primary_doc.get("filename") or "document")
+            is_upload_notif = query.lower().startswith("uploaded ") or (request.operation or "").upper() == "UPLOAD"
+
+            # 0. Upload Notification Fast-Path: reuse existing classification/routing without duplicate processing
+            if is_upload_notif:
+                cls_info = primary_doc.get("classification") if isinstance(primary_doc.get("classification"), dict) else None
+                route_info = primary_doc.get("routing") if isinstance(primary_doc.get("routing"), dict) else None
+                if not cls_info:
+                    from backend.app.services.document_classifier import (
+                        general_document_classifier,
+                        general_document_router,
+                    )
+                    cls_obj = general_document_classifier.classify(
+                        extracted_text=str(primary_doc.get("extracted_text") or ""),
+                        pages=primary_doc.get("pages"),
+                        sheets=primary_doc.get("sheets"),
+                        filename=filename,
+                        use_gemma=False,
+                    )
+                    route_obj = general_document_router.route(cls_obj)
+                    cls_info = cls_obj.model_dump()
+                    route_info = route_obj.model_dump()
+
+                dtype_label = str(cls_info.get("document_type") or primary_doc.get("document_type") or "general_document").replace("_", " ").title()
+                ev_list = cls_info.get("supporting_evidence") or []
+                ev_str = f"\n- **Supporting Evidence**: {', '.join(ev_list[:4])}" if ev_list else ""
+                action_msg = (route_info or {}).get("action_label") or "Ask questions about this document."
+                msg = (
+                    f"**Document uploaded:** `{filename}`\n"
+                    f"- **Detected type:** {dtype_label}"
+                    f"{ev_str}\n"
+                    f"- **Available action:** {action_msg}"
+                )
+                return CapabilityResult(
+                    success=True,
+                    capability=self.capability_name,
+                    operation="UPLOAD_CLASSIFIED",
+                    task_type=TaskTypeEnum.DOCUMENT_QA.value,
+                    answer=msg,
+                    answer_type="text",
+                    structured_data={"classification": cls_info, "routing": route_info},
+                    sources=[filename],
+                    confidence=0.95,
+                )
+
             # 1. Tender extraction & Tender QA flow
             if self._is_tender_bundle(docs, query, context):
                 source_names = [str(d.get("filename") or "uploaded_tender") for d in docs]
@@ -319,40 +366,9 @@ class DocumentCapability(BaseCapability):
                         confidence=0.95,
                     )
 
-                # C. Tender Follow-Up Q&A across complete document pages/sheets
-                cached_rep = None
-                if cached_intelligence:
-                    try:
-                        cached_rep = TenderConsultantReport(**cached_intelligence)
-                    except Exception:
-                        cached_rep = None
-
-                qa_res = tender_intelligence_engine.answer_consultant_question(
-                    docs, query, cached_report=cached_rep, task_id=task_id
-                )
-                answer = qa_res[0]
-                cited_sources = qa_res[1]
-                follow_up_suggestions = getattr(qa_res, "suggested_questions", []) or (
-                    intelligence_report_builder.generate_suggested_questions(cached_rep, last_query=query, last_answer=answer)
-                    if cached_rep else []
-                )
-
-                return CapabilityResult(
-                    success=True,
-                    capability=self.capability_name,
-                    operation="TENDER_QA",
-                    task_type=TaskTypeEnum.DOCUMENT_QA.value,
-                    answer=answer,
-                    answer_type="text",
-                    suggested_questions=follow_up_suggestions,
-                    structured_data={
-                        "cited_sources": cited_sources,
-                        "suggested_questions": follow_up_suggestions,
-                        "tender_intelligence": cached_intelligence,
-                    },
-                    sources=source_names,
-                    confidence=0.92,
-                )
+                # C. Normal General Chat Question / Request on a Tender PDF -> Path B (General Document System)
+                from backend.app.services.general_document import general_document_orchestrator
+                return general_document_orchestrator.execute(query, context, request)
 
             # If user explicitly requested tender consultant/extraction but document is NOT a tender, reject immediately
             if self._is_consultant_trigger(query) or self._is_raw_fields_trigger(query) or (request.operation or "").upper() in (
@@ -374,56 +390,9 @@ class DocumentCapability(BaseCapability):
                     confidence=1.0,
                 )
 
-            # 2. General (Non-Tender) Full-Document Summarization & Page-Retrieved QA
-            primary_doc = docs[0]
-            filename = str(primary_doc.get("filename") or "document")
-            records = collect_page_records(docs)
-            if not records:
-                return CapabilityResult(
-                    success=False,
-                    capability=self.capability_name,
-                    operation="EMPTY_TEXT",
-                    task_type=TaskTypeEnum.DOCUMENT_QA.value,
-                    answer=f"Could not extract readable text from `{filename}`.",
-                    answer_type="error",
-                    confidence=0.9,
-                )
-
-            if any(w in query.lower() for w in ("summarize", "summary", "overview", "brief")) or query.lower().startswith("uploaded "):
-                full_context = format_pages_for_prompt(records, max_chars=2600)
-                summary_prompt = (
-                    f"Summarize the following document clearly with main sections and key takeaways:\n\n"
-                    f"Document: {filename}\n\nContent:\n{full_context}"
-                )
-                summary_ans = answer_model_service.generate_general_response(summary_prompt, max_tokens=200)
-                return CapabilityResult(
-                    success=True,
-                    capability=self.capability_name,
-                    operation="SUMMARY",
-                    task_type=TaskTypeEnum.DOCUMENT_SUMMARY.value,
-                    answer=summary_ans,
-                    answer_type="text",
-                    sources=[filename],
-                    confidence=0.95,
-                )
-
-            relevant_context, cited = retrieve_evidence_for_query(records, query, max_pages=5, max_chars=2600)
-            prompt = (
-                f"Answer the user query strictly using the supplied document context (cite page numbers when available):\n\n"
-                f"Document: {filename}\n\nContent:\n{relevant_context}\n\nUser Question: {query}"
-            )
-            qa_ans = answer_model_service.generate_general_response(prompt)
-            return CapabilityResult(
-                success=True,
-                capability=self.capability_name,
-                operation="DOCUMENT_QA",
-                task_type=TaskTypeEnum.DOCUMENT_QA.value,
-                answer=qa_ans,
-                answer_type="text",
-                structured_data={"cited_sources": cited},
-                sources=[filename],
-                confidence=0.95,
-            )
+            # 2. Path B: General-Purpose Request Understanding & Capability Execution
+            from backend.app.services.general_document import general_document_orchestrator
+            return general_document_orchestrator.execute(query, context, request)
 
         except ValueError as ve:
             if "not appear to be a tender" in str(ve).lower():
@@ -447,7 +416,12 @@ class DocumentCapability(BaseCapability):
                 confidence=0.5,
             )
         except Exception as e:
-            logger.error(f"[DOCUMENT_CAPABILITY] Execution error: {e}")
+            logger.exception(f"[DOCUMENT_CAPABILITY] Execution error: {e}")
+            if task_id:
+                try:
+                    processing_progress_tracker.fail_task(task_id, "error", f"Document analysis error: {str(e)}")
+                except Exception:
+                    pass
             return CapabilityResult(
                 success=False,
                 capability=self.capability_name,
@@ -455,7 +429,7 @@ class DocumentCapability(BaseCapability):
                 task_type=TaskTypeEnum.DOCUMENT_QA.value,
                 answer=f"Document analysis error: {str(e)}",
                 answer_type="error",
-                confidence=0.5,
+                confidence=0.0,
             )
 
     def _collect_active_documents_from_paths(self, docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

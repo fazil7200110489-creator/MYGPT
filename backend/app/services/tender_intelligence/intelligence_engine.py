@@ -158,9 +158,9 @@ class TenderIntelligenceEngine:
             overview.financial_bid_opening_date = commercial.financial_bid_opening_date
             overview.financial_bid_opening_page = commercial.financial_bid_opening_page
 
-        # 6. Performance Security / PBG & Security Deposit
-        if commercial.performance_bank_guarantee_pbg == "NOT FOUND" and commercial.security_deposit != "NOT FOUND":
-            commercial.performance_bank_guarantee_pbg = f"Not specified / Governed by Security Deposit ({commercial.security_deposit})"
+        # 6. Performance Security / PBG & Security Deposit (never fabricate cross-field assumption)
+        if commercial.performance_bank_guarantee_pbg in ("NOT FOUND", "NOT SPECIFIED") and commercial.security_deposit not in ("NOT FOUND", "NOT SPECIFIED"):
+            commercial.performance_bank_guarantee_pbg = "NOT SPECIFIED"
 
     def evaluate_tender(
         self,
@@ -270,10 +270,17 @@ class TenderIntelligenceEngine:
                     "authority": flat.get("department_organization", {}).value or "Not specified",
                     "tender_id": flat.get("tender_id", {}).value or "Not specified",
                     "estimated_value": flat.get("estimated_tender_value", {}).value or "Not specified",
+                    "estimated_value_page": getattr(flat.get("estimated_tender_value"), "source_page", None),
                     "emd_value": flat.get("bid_emd_value", {}).value or "Not specified",
+                    "emd_page": getattr(flat.get("bid_emd_value"), "source_page", None),
+                    "emd_evidence": getattr(flat.get("bid_emd_value"), "source_text", None),
                     "submission_deadline": flat.get("bid_submission_end", {}).value or "Not specified",
+                    "submission_deadline_page": getattr(flat.get("bid_submission_end"), "source_page", None),
+                    "submission_deadline_evidence": getattr(flat.get("bid_submission_end"), "source_text", None),
                     "technical_bid_opening_date": flat.get("technical_bid_opening_date", {}).value or flat.get("bid_opening_date", {}).value or "Not specified",
+                    "technical_bid_opening_page": getattr(flat.get("technical_bid_opening_date") or flat.get("bid_opening_date"), "source_page", None),
                     "tender_publication_date": flat.get("tender_publication_date", {}).value or "Not specified",
+                    "tender_publication_page": getattr(flat.get("tender_publication_date"), "source_page", None),
                     "category": flat.get("category", {}).value or "Not specified",
                     "state": flat.get("state", {}).value or "Not specified",
                     "summary": extraction_result.detailed_summary,
@@ -415,16 +422,64 @@ class TenderIntelligenceEngine:
         package_name: Optional[str] = None,
         task_id: Optional[str] = None,
     ) -> TenderConsultantReport:
-        """Hybrid fast evaluation: deterministic entity extraction + single strategic reasoning pass."""
-        logger.info(f"[CONSULTANT_FAST] Executing hybrid fast analysis over {len(records)} page(s)...")
+        """Evidence-First Universal Pipeline: Structure -> Dimension Retrieval -> Gemma Interpretation -> Verification -> Report."""
+        logger.info(f"[CONSULTANT_FAST] Executing evidence-first analysis over {len(records)} page(s)...")
 
-        # 1. Deterministic Extraction across all factual dimensions
+        primary_doc = enriched_docs[0] if enriched_docs else (documents[0] if documents else {})
+        doc_hash = str(primary_doc.get("file_hash") or compute_bundle_signature(documents))[:16]
+        primary_filename = str(documents[0].get("filename") or "tender.pdf")
+        enable_dim_llm = os.getenv("MYGPT_DISABLE_DIM_LLM", "0") != "1"
+
+        # Stage B: Universal Document Structure Understanding (Phase A)
+        structure_index = None
+        try:
+            from .structure_engine import structure_engine
+            structure_index = structure_engine.discover_structure(
+                [{"page_number": r.page_number, "text": r.text} for r in records],
+                document_id=str(documents[0].get("document_id") or documents[0].get("id") or "doc_primary"),
+                filename=primary_filename,
+            )
+        except Exception as struct_err:
+            logger.warning(f"[TENDER_CONSULTANT] Structure discovery fallback: {struct_err}")
+
+        # Stage C: Dimension-Specific Hybrid Retrieval (BGE + BM25 + RRF + Clause Resolution)
+        rag_chunks: List[Any] = []
+        dim_rag: Dict[str, List[Any]] = {}
+        try:
+            from backend.app.services.rag.structure_chunker import structure_chunker
+            from backend.app.services.rag.tender_vector_index import tender_index_registry
+            from backend.app.services.rag.hybrid_retriever import hybrid_retriever
+
+            t_chunk_start = time.time()
+            rag_chunks = structure_chunker.chunk_document(primary_doc, doc_id=doc_hash, filename=primary_filename)
+            resource_monitor.log_stage(
+                "semantic_chunking",
+                t_chunk_start,
+                extra={"chunks_created": len(rag_chunks), "pages": len(records)},
+            )
+            tender_index_registry.get_or_create(doc_hash, chunks=rag_chunks)
+            dim_rag = hybrid_retriever.retrieve_all_dimensions(
+                doc_hash=doc_hash,
+                chunks=rag_chunks,
+                structure_index=structure_index,
+            )
+        except Exception as rag_err:
+            logger.debug(f"[TENDER_CONSULTANT] Dimension-specific RAG skipped: {rag_err}")
+
+        # Stage D: Evidence-Driven Extraction + Gemma Semantic Interpretation across all Dimensions
         if task_id:
             processing_progress_tracker.update_stage(
                 task_id, "identifying_requirements", "Identifying tender requirements and scope...", status="running"
             )
         t_ext_start = time.time()
-        overview_obj, scope_obj = extract_overview_facts(records, anchors)
+        overview_obj, scope_obj = extract_overview_facts(
+            records,
+            anchors,
+            index=index,
+            structure_index=structure_index,
+            rag_evidence=dim_rag.get("overview_timeline"),
+            use_llm=enable_dim_llm,
+        )
 
         if task_id:
             processing_progress_tracker.update_stage(
@@ -433,7 +488,13 @@ class TenderIntelligenceEngine:
             processing_progress_tracker.update_stage(
                 task_id, "analysing_eligibility", "Analysing eligibility and qualification criteria...", status="running"
             )
-        eligibility_obj = extract_eligibility_conditions(records, index)
+        eligibility_obj = extract_eligibility_conditions(
+            records,
+            index,
+            structure_index=structure_index,
+            doc_hash=doc_hash,
+            use_llm=enable_dim_llm,
+        )
 
         if task_id:
             processing_progress_tracker.update_stage(
@@ -442,7 +503,13 @@ class TenderIntelligenceEngine:
             processing_progress_tracker.update_stage(
                 task_id, "reviewing_specifications", "Reviewing technical specifications & OEM requirements...", status="running"
             )
-        spec_obj, oem_obj, compliance_obj = extract_technical_specifications(records, index)
+        spec_obj, oem_obj, compliance_obj = extract_technical_specifications(
+            records,
+            index,
+            structure_index=structure_index,
+            rag_evidence=dim_rag.get("boq_specs"),
+            use_llm=enable_dim_llm,
+        )
 
         if task_id:
             processing_progress_tracker.update_stage(
@@ -454,7 +521,15 @@ class TenderIntelligenceEngine:
         commercial_anchors = dict(anchors or {})
         if overview_obj.tender_fee and not commercial_anchors.get("tender_fee"):
             commercial_anchors["tender_fee"] = overview_obj.tender_fee
-        commercial_obj, legal_obj = extract_commercial_and_legal(records, index, commercial_anchors)
+        comm_legal_rag = (dim_rag.get("commercial_financial") or []) + (dim_rag.get("contractual_legal") or [])
+        commercial_obj, legal_obj = extract_commercial_and_legal(
+            records,
+            index,
+            commercial_anchors,
+            structure_index=structure_index,
+            rag_evidence=comm_legal_rag,
+            use_llm=enable_dim_llm,
+        )
         t_extraction = round(time.time() - t_ext_start, 3)
 
         # Stage 2: Advanced Intelligent 6-Category Compliance Matrix & Readiness Assessment
@@ -512,34 +587,16 @@ class TenderIntelligenceEngine:
         t_ctx_start = time.time()
         current_date_str = datetime.now().strftime("%Y-%m-%d")
 
-        # Phase 6: Shared Hybrid RAG Evidence Layer across all 11 Dimensions
-        primary_doc = enriched_docs[0] if enriched_docs else (documents[0] if documents else {})
-        doc_hash = str(primary_doc.get("file_hash") or compute_bundle_signature(documents))[:16]
+        # Reuse Dimension-Specific RAG Evidence for Strategic Reasoning
         strategic_rag_evidence: List[Any] = []
-        try:
-            from backend.app.services.rag.structure_chunker import structure_chunker
-            from backend.app.services.rag.tender_vector_index import tender_index_registry
-            from backend.app.services.rag.hybrid_retriever import hybrid_retriever
-
-            t_chunk_start = time.time()
-            rag_chunks = structure_chunker.chunk_document(primary_doc, doc_id=doc_hash, filename=primary_filename)
-            resource_monitor.log_stage(
-                "semantic_chunking",
-                t_chunk_start,
-                extra={
-                    "chunks_created": len(rag_chunks),
-                    "pages": len(records),
-                },
-            )
-            tender_index_registry.get_or_create(doc_hash, chunks=rag_chunks)
-            strategic_rag_evidence = hybrid_retriever.search(
-                doc_hash,
-                "bidder eligibility criteria financial turnover penalties risks MAF OEM submission deadline",
-                chunks=rag_chunks,
-                top_k=4,
-            )
-        except Exception as rag_err:
-            logger.debug(f"[TENDER_CONSULTANT] Hybrid RAG retrieval skipped: {rag_err}")
+        for dim_key in ("eligibility", "commercial_financial", "contractual_legal", "overview_timeline"):
+            for item in (dim_rag.get(dim_key) or [])[:2]:
+                if item not in strategic_rag_evidence:
+                    strategic_rag_evidence.append(item)
+                if len(strategic_rag_evidence) >= 6:
+                    break
+            if len(strategic_rag_evidence) >= 6:
+                break
 
         structured_context = self._build_gemma_context(
             overview=overview_obj,
@@ -742,10 +799,7 @@ class TenderIntelligenceEngine:
         )
 
         # Strategy
-        prebid_queries = res_json.get("prebid_clarification_questions") or [
-            f"Query 1 [Page {p_num}]: Clarify milestone acceptance timeline from the date of physical delivery.",
-            f"Query 2 [Page {p_num}]: Clarify whether equivalent certifications are acceptable for technical compliance.",
-        ]
+        prebid_queries = res_json.get("prebid_clarification_questions") or []
         priorities = res_json.get("bid_preparation_priorities") or [
             "1. Secure OEM Manufacturer Authorization Form (MAF)",
             "2. Assemble CA-audited turnover and similar work completion certificates",
@@ -1030,8 +1084,10 @@ class TenderIntelligenceEngine:
         except Exception as ce:
             logger.warning(f"[CONSULTANT] Adaptive correction encounter warning: {ce}")
 
-        # Programmatic Validation
+        # Programmatic Validation & Deterministic Verification Engine
         report = intelligence_validator.validate_report(report, records)
+        from .verification_engine import verification_engine
+        report = verification_engine.verify_and_ground(report, records, index=index)
 
         # Presentation Markdown
         t_rep_start = time.time()
@@ -1178,8 +1234,10 @@ class TenderIntelligenceEngine:
         except Exception as ce:
             logger.warning(f"[CONSULTANT] Adaptive correction encounter warning: {ce}")
 
-        # Programmatic Validation
+        # Programmatic Validation & Deterministic Verification Engine
         report = intelligence_validator.validate_report(report, records)
+        from .verification_engine import verification_engine
+        report = verification_engine.verify_and_ground(report, records, index=index)
 
         # Presentation Markdown
         t_rep_start = time.time()
@@ -2612,33 +2670,18 @@ class TenderIntelligenceEngine:
     @staticmethod
     def _evaluate_deadline_status(deadline_str: Optional[str], current_date_str: str) -> Tuple[bool, Optional[str]]:
         """Evaluates whether submission deadline has passed relative to current reference date.
-        Returns (is_passed, formatted_deadline_string).
+        Supports numeric and text-month dates; never marks passed if date cannot be reliably parsed.
         """
-        if not deadline_str or not deadline_str.strip():
+        from .verification_engine import parse_tender_date
+
+        target_dt = parse_tender_date(deadline_str)
+        if not target_dt:
             return False, None
-        clean = deadline_str.strip()
-        m1 = re.search(r'(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})', clean)
-        m2 = re.search(r'(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})', clean)
         try:
             cur_dt = datetime.strptime(current_date_str, "%Y-%m-%d")
         except Exception:
             return False, None
-        target_dt = None
-        if m1:
-            d, m, y = int(m1.group(1)), int(m1.group(2)), int(m1.group(3))
-            try:
-                target_dt = datetime(y, m, d)
-            except ValueError:
-                pass
-        elif m2:
-            y, m, d = int(m2.group(1)), int(m2.group(2)), int(m2.group(3))
-            try:
-                target_dt = datetime(y, m, d)
-            except ValueError:
-                pass
-        if target_dt:
-            return target_dt < cur_dt, target_dt.strftime("%d-%b-%Y")
-        return False, None
+        return target_dt < cur_dt, target_dt.strftime("%d-%b-%Y")
 
     def _call_gemma_json(self, prompt: str, max_tokens: int = 700) -> Dict[str, Any]:
         """Calls Gemma 4 E2B and extracts clean JSON dictionary with recovery heuristics."""

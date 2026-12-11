@@ -135,35 +135,80 @@ class TenderVectorIndex:
         self.doc_hash = doc_hash
         self.index: Optional[Any] = None
         self.chunks: List[TenderChunk] = []
+        self.chunk_fingerprint: str = ""
+        self.schema_version: str = "v2_section_aware"
         self.embedding_provider = LocalEmbeddingProvider()
         os.makedirs(_INDEX_STORAGE_DIR, exist_ok=True)
         self.index_file = os.path.join(_INDEX_STORAGE_DIR, f"{doc_hash}.faiss")
         self.meta_file = os.path.join(_INDEX_STORAGE_DIR, f"{doc_hash}_meta.json")
 
+    @staticmethod
+    def compute_chunk_fingerprint(chunks: Optional[List[TenderChunk]]) -> str:
+        """Computes a deterministic fingerprint over chunk IDs, text content, and Phase A section metadata."""
+        if not chunks:
+            return ""
+        import hashlib
+        sig = "|".join(
+            f"{c.chunk_id}:{getattr(c, 'section_type', '')}:{int(getattr(c, 'is_toc', False))}:{int(getattr(c, 'is_portal_instruction', False))}:{hashlib.md5((getattr(c, 'text', '') or '').encode('utf-8')).hexdigest()[:8]}"
+            for c in chunks
+        )
+        return hashlib.md5(sig.encode("utf-8")).hexdigest()[:16]
+
     def exists(self) -> bool:
         """Checks if pre-built persistent index exists on disk."""
         return os.path.exists(self.index_file) and os.path.exists(self.meta_file)
 
-    def load_from_disk(self) -> bool:
-        """Loads index and chunk metadata from disk if available."""
+    def load_from_disk(self, expected_chunks: Optional[List[TenderChunk]] = None) -> bool:
+        """Loads index and chunk metadata from disk after validating schema version, counts, and fingerprint."""
         if not self.exists() or faiss is None:
             return False
 
         try:
             t0 = time.time()
-            self.index = faiss.read_index(self.index_file)
             with open(self.meta_file, "r", encoding="utf-8") as f:
                 meta_json = json.load(f)
-            self.chunks = [TenderChunk(**c) for c in meta_json.get("chunks", [])]
+
+            cached_ver = meta_json.get("schema_version")
+            if cached_ver != self.schema_version:
+                logger.info(
+                    f"[TENDER_VECTOR_INDEX] Cache invalidated for {self.doc_hash[:12]}: "
+                    f"schema_version mismatch (cached={cached_ver}, expected={self.schema_version})."
+                )
+                return False
+
+            loaded_chunks = [TenderChunk(**c) for c in meta_json.get("chunks", [])]
+            loaded_index = faiss.read_index(self.index_file)
+
+            if loaded_index.ntotal != len(loaded_chunks):
+                logger.info(
+                    f"[TENDER_VECTOR_INDEX] Cache invalidated for {self.doc_hash[:12]}: "
+                    f"FAISS ntotal ({loaded_index.ntotal}) != chunk count ({len(loaded_chunks)})."
+                )
+                return False
+
+            cached_fp = meta_json.get("chunk_fingerprint") or ""
+            if expected_chunks is not None:
+                expected_fp = self.compute_chunk_fingerprint(expected_chunks)
+                if len(loaded_chunks) != len(expected_chunks) or cached_fp != expected_fp:
+                    logger.info(
+                        f"[TENDER_VECTOR_INDEX] Cache invalidated for {self.doc_hash[:12]}: "
+                        f"chunk set changed (cached={len(loaded_chunks)}/{cached_fp}, current={len(expected_chunks)}/{expected_fp})."
+                    )
+                    return False
+
+            self.index = loaded_index
+            self.chunks = loaded_chunks
+            self.chunk_fingerprint = cached_fp
             logger.info(
-                f"[TENDER_VECTOR_INDEX] Loaded {len(self.chunks)} vectors for hash={self.doc_hash[:12]} "
-                f"from disk in {time.time() - t0:.3f}s"
+                f"[TENDER_VECTOR_INDEX] Cache HIT: loaded {len(self.chunks)} vectors for hash={self.doc_hash[:12]} "
+                f"(fp={cached_fp}) from disk in {time.time() - t0:.3f}s"
             )
             return True
         except Exception as e:
             logger.warning(f"[TENDER_VECTOR_INDEX] Failed to load index {self.doc_hash}: {e}")
             self.index = None
             self.chunks = []
+            self.chunk_fingerprint = ""
             return False
 
     def build_and_save(self, chunks: List[TenderChunk]) -> bool:
@@ -172,10 +217,22 @@ class TenderVectorIndex:
             return False
 
         t_build_start = time.time()
-        texts = [c.text for c in chunks]
-
-        # Sequential batch embedding with resource monitoring
-        embeddings = self.embedding_provider.embed_texts(texts)
+        # Optimization: embed only substantive chunks; assign zero-vectors to TOC/portal boilerplate
+        # so vector indices stay 1:1 aligned with self.chunks without wasting CPU ONNX cycles.
+        substantive_indices = [
+            idx for idx, c in enumerate(chunks)
+            if not getattr(c, "is_toc", False) and not getattr(c, "is_portal_instruction", False)
+        ]
+        if len(substantive_indices) == len(chunks):
+            embeddings = self.embedding_provider.embed_texts([c.text for c in chunks])
+        else:
+            embeddings = np.zeros((len(chunks), _EMBEDDING_DIM), dtype=np.float32)
+            if substantive_indices:
+                sub_texts = [chunks[i].text for i in substantive_indices]
+                sub_embs = self.embedding_provider.embed_texts(sub_texts)
+                for row_pos, chunk_idx in enumerate(substantive_indices):
+                    embeddings[chunk_idx] = sub_embs[row_pos]
+                del sub_embs
 
         # Build FAISS Flat Inner-Product Index (exact cosine similarity)
         t_faiss_start = time.time()
@@ -187,14 +244,18 @@ class TenderVectorIndex:
 
         self.index = index
         self.chunks = list(chunks)
+        self.chunk_fingerprint = self.compute_chunk_fingerprint(self.chunks)
 
         # Persist to disk
         try:
             faiss.write_index(index, self.index_file)
             meta_payload = {
                 "doc_hash": self.doc_hash,
+                "schema_version": self.schema_version,
+                "chunk_fingerprint": self.chunk_fingerprint,
                 "created_at": time.time(),
                 "chunk_count": len(chunks),
+                "vector_count": index.ntotal,
                 "chunks": [c.model_dump() for c in chunks],
             }
             with open(self.meta_file, "w", encoding="utf-8") as f:
@@ -226,13 +287,15 @@ class TenderVectorIndex:
         content_type: Optional[str] = None,
         min_page: Optional[int] = None,
         max_page: Optional[int] = None,
+        section_types: Optional[List[str]] = None,
+        exclude_non_substantive: bool = True,
     ) -> List[Tuple[TenderChunk, float]]:
-        """Performs semantic vector search with optional metadata filtering."""
+        """Performs semantic vector search with optional metadata & section filtering."""
         if self.index is None or not self.chunks or self.index.ntotal == 0:
             return []
 
         q_vec = self.embedding_provider.embed_query(query)
-        fetch_k = min(top_k * 3, self.index.ntotal)
+        fetch_k = min(max(top_k * 4, 20), self.index.ntotal)
         scores, indices = self.index.search(q_vec, fetch_k)
 
         results: List[Tuple[TenderChunk, float]] = []
@@ -242,6 +305,12 @@ class TenderVectorIndex:
             chunk = self.chunks[idx]
 
             # Metadata filtering
+            if exclude_non_substantive and (
+                getattr(chunk, "is_toc", False) or getattr(chunk, "is_portal_instruction", False)
+            ):
+                continue
+            if section_types and getattr(chunk, "section_type", "CUSTOM_UNCLASSIFIED") not in section_types:
+                continue
             if content_type and chunk.content_type != content_type:
                 continue
             if min_page and chunk.page_number < min_page:
@@ -274,15 +343,21 @@ class TenderIndexRegistry:
 
     @classmethod
     def get_or_create(cls, doc_hash: str, chunks: Optional[List[TenderChunk]] = None) -> TenderVectorIndex:
-        """Retrieves loaded index or builds/loads it from disk, managing LRU bounded memory."""
+        """Retrieves loaded index or builds/loads it from disk, validating chunk consistency."""
+        expected_fp = TenderVectorIndex.compute_chunk_fingerprint(chunks) if chunks else ""
         if doc_hash in cls._indices:
             cls._indices.move_to_end(doc_hash)
             idx = cls._indices[doc_hash]
-            if idx.index is not None:
-                return idx
+            if idx.index is not None and idx.index.ntotal == len(idx.chunks):
+                if not chunks or (len(idx.chunks) == len(chunks) and idx.chunk_fingerprint == expected_fp):
+                    return idx
+                logger.info(
+                    f"[TENDER_INDEX_REGISTRY] In-memory cache invalidated for {doc_hash[:12]} "
+                    f"(fp={idx.chunk_fingerprint} vs {expected_fp}). Rebuilding..."
+                )
 
         idx = TenderVectorIndex(doc_hash)
-        if idx.load_from_disk():
+        if idx.load_from_disk(expected_chunks=chunks):
             cls._register_index(doc_hash, idx)
             return idx
 

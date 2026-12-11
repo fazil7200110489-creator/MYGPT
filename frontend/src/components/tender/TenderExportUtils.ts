@@ -33,9 +33,100 @@ function escapeCsvCell(val: any): string {
   return `"${str}"`
 }
 
+export function normalizeDisplayText(val: any): string {
+  if (val === null || val === undefined) return ''
+  let s = String(val)
+  // Strip internal parser markers without deleting data
+  s = s.replace(/\[(?:STRUCTURED_TABLES|TABLE_DATA|END_TABLE|PAGE_BREAK|OCR_TEXT)\]/gi, '\n')
+  const lines = s.split(/\r?\n/)
+  const out: string[] = []
+  let headers: string[] | null = null
+  for (const rawLine of lines) {
+    const ln = rawLine.trim()
+    if (!ln) {
+      headers = null
+      continue
+    }
+    if (/^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(ln)) continue
+    if (/^(?:Page\s+\d+\s+of\s+\d+|-\s*\d+\s*-)$/i.test(ln)) continue
+    if (ln.includes('|')) {
+      const cells = ln.replace(/^\||\|$/g, '').split('|').map(c => c.trim())
+      const nonEmpty = cells.filter(Boolean)
+      if (!nonEmpty.length) continue
+      if (!headers && nonEmpty.length >= 2 && nonEmpty.every(c => c.length <= 45) &&
+          /\b(?:sl|no|criteria|description|item|qty|document|page|particulars|parameter)\b/i.test(nonEmpty.join(' '))) {
+        headers = cells
+        continue
+      }
+      if (headers && cells.length === headers.length) {
+        const pairs = headers
+          .map((h, i) => (cells[i] && cells[i] !== '-' ? `${repairJoinedWords(h)}: ${repairJoinedWords(cells[i])}` : ''))
+          .filter(Boolean)
+        if (pairs.length) out.push(pairs.join('; '))
+      } else {
+        out.push(nonEmpty.map(repairJoinedWords).join(' — '))
+      }
+    } else {
+      headers = null
+      out.push(repairJoinedWords(ln))
+    }
+  }
+  return out.join(' ').replace(/\s{2,}/g, ' ').trim()
+}
+
+function repairJoinedWords(tokText: string): string {
+  return tokText
+    .split(' ')
+    .map(tok => {
+      const low = tok.toLowerCase()
+      if (low.includes('://') || low.includes('@') || tok.includes('/') ||
+          /wifi|wi-fi|onvif|ios|macos|eprocurement|etender/i.test(low) ||
+          /^[A-Z0-9._\-]{2,}$/.test(tok)) {
+        return tok
+      }
+      return tok
+        .replace(/([a-z])([A-Z][a-z]{2,})/g, '$1 $2')
+        .replace(/([A-Za-z]+)tobe\b/gi, '$1 to be')
+        .replace(/\btobe([A-Za-z]+)/gi, 'to be $1')
+        .replace(/\bshouldbe\b/gi, 'should be')
+        .replace(/\bmustbe\b/gi, 'must be')
+        .replace(/\bshallbe\b/gi, 'shall be')
+        .replace(/([A-Za-z]{3,})with([a-z]{3,})/g, '$1 with $2')
+        .replace(/\b(Server|Camera|System|Power|Data|Cable|Rack|Mount|Unit|Device)for([a-z]{4,})/gi, '$1 for $2')
+        .replace(/(\d+[Gg])or(\d+[Gg])/g, '$1 or $2')
+        .replace(/([A-Za-z]+)(camera|feature|connectivity|software|streaming)/g, '$1 $2')
+    })
+    .join(' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
+function formatStructuredParagraphHtml(rawText: string): string {
+  const clean = normalizeDisplayText(rawText)
+  if (!clean) return ''
+  if (clean.length <= 180 && !/\(\s*(?:i{1,3}|a|b)\s*\)/i.test(clean)) {
+    return escapeHtml(clean)
+  }
+  const parts = clean.split(/(?=\(\s*(?:i{1,3}|iv|v|[a-d])\s*\))/i).map(p => p.trim()).filter(Boolean)
+  const mainParts: string[] = []
+  const docParts: string[] = []
+  for (const p of parts) {
+    if (/^\(\s*(?:i{1,3}|iv|v)\s*\)/i.test(p) || /\b(?:copy of|certificate|balance sheet|work order|affidavit|proof of)\b/i.test(p)) {
+      docParts.push(p)
+    } else {
+      mainParts.push(p)
+    }
+  }
+  let html = `<div><strong>Requirement:</strong> ${escapeHtml(mainParts.join('; ') || clean)}</div>`
+  if (docParts.length) {
+    html += `<div style="margin-top:4px;"><strong>Documents:</strong> ${escapeHtml(docParts.join('; '))}</div>`
+  }
+  return html
+}
+
 function escapeHtml(val: any): string {
   if (val === null || val === undefined) return ''
-  return String(val)
+  return normalizeDisplayText(val)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -45,7 +136,7 @@ function escapeHtml(val: any): string {
 
 function formatClean(val: any, fallback = 'Not specified in tender notice; verify against GCC'): string {
   if (val === null || val === undefined) return fallback
-  const s = String(val).trim()
+  const s = normalizeDisplayText(val)
   if (!s || s.toUpperCase() === 'NOT FOUND' || s.toUpperCase() === '[ NOT SPECIFIED IN TENDER ]' || s.toUpperCase() === 'N/A' || s.toUpperCase() === 'NONE') {
     return fallback
   }
@@ -477,7 +568,7 @@ export function generateFullTenderHtml(report: MasterTenderReport): string {
         ${(el.conditions || []).map((c: EligibilityConditionItem, idx: number) => `
           <tr>
             <td>${idx + 1}</td>
-            <td><strong>${escapeHtml(c.category || 'General')}</strong><br><small style="color:#64748b;">${escapeHtml(c.department_requirement || '')}</small></td>
+            <td><strong>${escapeHtml(c.category || 'General')}</strong><div style="color:#475569; margin-top:3px; font-size:11px;">${formatStructuredParagraphHtml(c.department_requirement || '')}</div></td>
             <td><span class="badge ${c.is_mandatory ? 'badge-mandatory' : 'badge-optional'}">${c.is_mandatory ? 'Mandatory' : 'Optional'}</span></td>
             <td>${escapeHtml(c.verbatim_evidence || c.disqualification_effect || 'Failure to comply will lead to rejection')}</td>
             <td>${escapeHtml(c.supporting_document_required || 'Certified Document')}</td>

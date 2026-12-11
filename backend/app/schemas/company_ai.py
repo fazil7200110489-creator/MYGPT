@@ -211,6 +211,11 @@ class ConversationState(BaseModel):
     last_file_metadata: Dict[str, Any] = Field(default_factory=dict, description="Metadata of generated document")
     active_document: Optional[Dict[str, Any]] = Field(default=None, description="Currently active uploaded/generated document descriptor")
     active_document_id: Optional[str] = Field(default=None, description="ID of currently active document")
+    uploaded_document_ids: List[str] = Field(default_factory=list, description="All document IDs uploaded in this conversation")
+    last_compared_doc_ids: List[str] = Field(default_factory=list, description="Document IDs from the most recent comparison")
+    last_comparison_data: Optional[Dict[str, Any]] = Field(default=None, description="Structured comparison table for follow-up/export")
+    last_reconciliation_data: Optional[Dict[str, Any]] = Field(default=None, description="Most recent dynamic Excel reconciliation result")
+    last_multi_calc_data: Optional[Dict[str, Any]] = Field(default=None, description="Most recent multi-workbook calculation result")
 
     def get_task_state(self) -> Dict[str, Any]:
         """Returns structured active task state for context continuation."""

@@ -22,8 +22,10 @@ class TenderJobStore:
     def __init__(self, job_dir: Optional[str] = None, max_workers: int = 2) -> None:
         self.job_dir = job_dir or settings.TENDER_JOB_DIR
         self.uploads_dir = os.path.join(self.job_dir, "uploads")
+        self.persistent_dir = os.path.join(self.job_dir, "persistent_docs")
         self.db_path = os.path.join(self.job_dir, "jobs.db")
         os.makedirs(self.uploads_dir, exist_ok=True)
+        os.makedirs(self.persistent_dir, exist_ok=True)
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="tender-v1")
         self._init_db()
@@ -63,6 +65,23 @@ class TenderJobStore:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_tender_jobs_exp ON tender_jobs(expires_at)"
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS persistent_tender_docs (
+                        doc_ref TEXT PRIMARY KEY,
+                        job_id TEXT NOT NULL,
+                        owner_hash TEXT NOT NULL,
+                        filename TEXT NOT NULL,
+                        file_hash TEXT NOT NULL,
+                        file_path TEXT NOT NULL,
+                        bound_bcid INTEGER,
+                        created_at REAL NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_persistent_docs_job ON persistent_tender_docs(job_id)"
+                )
                 conn.commit()
             finally:
                 conn.close()
@@ -94,10 +113,13 @@ class TenderJobStore:
 
     def _cleanup_temp_path(self, temp_path: Optional[str], job_id: str) -> None:
         if temp_path and os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
+            abs_temp = os.path.abspath(temp_path)
+            abs_persistent = os.path.abspath(self.persistent_dir)
+            if not abs_temp.startswith(abs_persistent + os.sep):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
         job_upload_dir = os.path.join(self.uploads_dir, job_id)
         if os.path.isdir(job_upload_dir):
             try:
@@ -138,12 +160,15 @@ class TenderJobStore:
                 return existing
 
         job_id = str(uuid.uuid4())
-        job_upload_dir = os.path.join(self.uploads_dir, job_id)
-        os.makedirs(job_upload_dir, exist_ok=True)
+        doc_ref = f"doc_{job_id}"
+        file_hash = hashlib.sha256(file_bytes).hexdigest()
         safe_name = os.path.basename(filename or "tender.pdf").replace("..", "_")
-        temp_path = os.path.join(job_upload_dir, safe_name)
-        with open(temp_path, "wb") as f:
-            f.write(file_bytes)
+        canonical_dir = os.path.join(self.persistent_dir, file_hash[:24])
+        os.makedirs(canonical_dir, exist_ok=True)
+        temp_path = os.path.join(canonical_dir, safe_name)
+        if not os.path.exists(temp_path):
+            with open(temp_path, "wb") as f:
+                f.write(file_bytes)
 
         now = time.time()
         expires_at = now + settings.TENDER_JOB_TTL_SECONDS
@@ -171,11 +196,95 @@ class TenderJobStore:
                         expires_at,
                     ),
                 )
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO persistent_tender_docs (
+                        doc_ref, job_id, owner_hash, filename, file_hash, file_path, bound_bcid, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+                    """,
+                    (doc_ref, job_id, owner_hash, safe_name, file_hash, temp_path, now),
+                )
                 conn.commit()
             finally:
                 conn.close()
 
         return self.get_job(job_id)  # type: ignore[return-value]
+
+    def get_doc_ref_for_job(self, job_id: str) -> Optional[str]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT doc_ref FROM persistent_tender_docs WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                return row["doc_ref"] if row else None
+            finally:
+                conn.close()
+
+    def resolve_persistent_document(
+        self,
+        doc_ref: str,
+        bcid: Optional[int] = None,
+        owner_hash: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Resolves a persistent MYGPT document reference to its canonical PDF path with bid/owner validation."""
+        ref = (doc_ref or "").strip()
+        if not ref:
+            return {"ok": False, "status_code": 400, "error": "Missing MYGPT document reference."}
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM persistent_tender_docs WHERE doc_ref = ? OR job_id = ? LIMIT 1",
+                    (ref, ref),
+                ).fetchone()
+                if not row:
+                    return {
+                        "ok": False,
+                        "status_code": 404,
+                        "error": f"Original uploaded tender document reference '{ref}' was not found in MYGPT storage.",
+                    }
+                rec = dict(row)
+                if owner_hash and rec.get("owner_hash") and rec["owner_hash"] != owner_hash:
+                    return {
+                        "ok": False,
+                        "status_code": 403,
+                        "error": "Not authorized to access this MYGPT document reference.",
+                    }
+                bound = rec.get("bound_bcid")
+                if bcid is not None:
+                    if bound is not None and int(bound) != int(bcid):
+                        return {
+                            "ok": False,
+                            "status_code": 403,
+                            "error": f"Document reference '{ref}' is already associated with another bid and cannot be used for Bid #{bcid}.",
+                        }
+                    if bound is None:
+                        conn.execute(
+                            "UPDATE persistent_tender_docs SET bound_bcid = ? WHERE doc_ref = ?",
+                            (int(bcid), rec["doc_ref"]),
+                        )
+                        conn.commit()
+            finally:
+                conn.close()
+
+        file_path = rec.get("file_path") or ""
+        if not file_path or not os.path.exists(file_path):
+            return {
+                "ok": False,
+                "status_code": 404,
+                "error": "The original uploaded tender PDF is no longer available in MYGPT storage.",
+            }
+        return {
+            "ok": True,
+            "doc_ref": rec["doc_ref"],
+            "job_id": rec["job_id"],
+            "file_path": file_path,
+            "filename": rec["filename"],
+            "file_hash": rec["file_hash"],
+        }
 
     def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         now = time.time()

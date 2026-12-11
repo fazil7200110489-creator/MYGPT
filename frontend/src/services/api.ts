@@ -434,6 +434,19 @@ export const api = {
     return res.json()
   },
 
+  async confirmDocumentType(docId: string, documentType: string) {
+    const res = await fetch(`${BASE_URL}/api/company/documents/${docId}/confirm-type`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ document_type: documentType })
+    })
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}))
+      throw new Error(errData.detail || 'Document type confirmation failed')
+    }
+    return res.json()
+  },
+
   getTaskEventsUrl(taskId: string): string {
     return `${BASE_URL}/api/company/tasks/${taskId}/events`
   },

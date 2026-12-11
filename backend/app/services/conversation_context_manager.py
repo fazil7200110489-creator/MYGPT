@@ -56,6 +56,8 @@ class ConversationContextManager:
                 state.active_document = None
             if hasattr(state, "active_document_ids") and state.active_document_ids and doc_id in state.active_document_ids:
                 state.active_document_ids = [d for d in state.active_document_ids if d != doc_id]
+            if hasattr(state, "uploaded_document_ids") and state.uploaded_document_ids and doc_id in state.uploaded_document_ids:
+                state.uploaded_document_ids = [d for d in state.uploaded_document_ids if d != doc_id]
             if hasattr(state, "conversation_documents") and state.conversation_documents:
                 state.conversation_documents = [
                     d for d in state.conversation_documents
@@ -261,11 +263,15 @@ class ConversationContextManager:
             state.conversation_documents = []
         if not hasattr(state, "documents") or state.documents is None:
             state.documents = []
+        if not hasattr(state, "uploaded_document_ids") or state.uploaded_document_ids is None:
+            state.uploaded_document_ids = []
 
         if not any((d.get("document_id") == new_doc_id or d.get("id") == new_doc_id) for d in state.conversation_documents):
             state.conversation_documents.append(doc_dict_normalized)
         if not any((d.get("document_id") == new_doc_id or d.get("id") == new_doc_id) for d in state.documents):
             state.documents.append(doc_dict_normalized)
+        if new_doc_id and new_doc_id not in state.uploaded_document_ids:
+            state.uploaded_document_ids.append(new_doc_id)
 
         # STRICT ISOLATION: Single-document uploads isolate active_document_ids to just this document
         # Only explicit multi-PDF packages retain multiple active IDs
@@ -343,15 +349,17 @@ class ConversationContextManager:
             return state.active_document
         return None
 
-    def resolve_document_for_query(self, session_id: str, query: str) -> Optional[Dict[str, Any]]:
+    def resolve_document_for_query(
+        self, session_id: str, query: str, allow_active_fallback: bool = True
+    ) -> Optional[Dict[str, Any]]:
         """Resolves target active document from user query references following strict 4-level priority:
         1. Explicit document uploaded in current request (handled by caller if document_id present)
-        2. Explicit document reference / filename mentioned in query
-        3. Explicit previous document reference ("previous document", "earlier document", "first document", "document A", etc.)
-        4. Current active_document (verifying authoritative file type)
+        2. Explicit document reference / filename or distinctive title tokens mentioned in query
+        3. Explicit previous document reference ("previous document", "earlier document", "first document", "document A")
+        4. Current active_document (never silently switching when user says "this document"/"this report"/"this pdf")
         """
         state = self.get_state(session_id)
-        raw_docs = getattr(state, "documents", []) or getattr(state, "conversation_documents", []) or []
+        raw_docs = getattr(state, "conversation_documents", []) or getattr(state, "documents", []) or []
         if not raw_docs and state.active_document:
             raw_docs = [state.active_document]
         if not raw_docs:
@@ -364,10 +372,29 @@ class ConversationContextManager:
             fname = str(d.get("filename") or "").lower()
             base_fname = os.path.splitext(fname)[0]
             if len(base_fname) >= 4 and (base_fname in query_lower or fname in query_lower):
-                if state.active_document != d:
+                if (state.active_document_id or "") != str(d.get("id") or d.get("document_id") or ""):
                     self.set_active_document(session_id, d)
                     logger.info(f"ContextManager: Resolved document from explicit filename match '{query}' -> '{d.get('filename')}'")
                 return d
+
+        # 1b. Distinctive title-token match (e.g. "Mobile App Bugs report" -> "Mobile App Bugs and Difficulties Report.pdf")
+        _stop = {"the", "this", "that", "from", "with", "about", "document", "report", "file", "pdf", "docx", "xlsx", "letter", "resume", "invoice", "switch", "return", "back", "show", "read", "for", "and"}
+        q_tokens = {t for t in re.findall(r"[a-z0-9]{3,}", query_lower) if t not in _stop}
+        if len(q_tokens) >= 2 and len(raw_docs) > 1:
+            scored: List[Tuple[int, Dict[str, Any]]] = []
+            for d in raw_docs:
+                base_fname = os.path.splitext(str(d.get("filename") or "").lower())[0]
+                f_tokens = {t for t in re.findall(r"[a-z0-9]{3,}", base_fname) if t not in _stop}
+                overlap = len(q_tokens & f_tokens)
+                if overlap >= 2:
+                    scored.append((overlap, d))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            if len(scored) == 1 or (len(scored) >= 2 and scored[0][0] > scored[1][0]):
+                target_d = scored[0][1]
+                if (state.active_document_id or "") != str(target_d.get("id") or target_d.get("document_id") or ""):
+                    self.set_active_document(session_id, target_d)
+                    logger.info(f"ContextManager: Switched document via title token match '{query}' -> '{target_d.get('filename')}'")
+                return target_d
 
         # 2. Explicit Previous / Earlier Document reference ("previous document", "earlier document", "first document", "document A", "previous recruitment document")
         is_previous_doc_requested = bool(re.search(
@@ -404,8 +431,12 @@ class ConversationContextManager:
                 return earlier_doc
 
         # 3. Current active_document (Strict Document Locking & Authoritative File Type check)
+        if not allow_active_fallback:
+            return None
+
         if state.active_document:
-            active_ext = str((state.active_document.get("file_type") or state.active_document.get("extension") or os.path.splitext(state.active_document.get("filename", ""))[1])).lower()
+            active_fname_ext = os.path.splitext(str(state.active_document.get("filename") or ""))[1].lower()
+            active_ext = str((state.active_document.get("file_type") or state.active_document.get("extension") or active_fname_ext)).lower()
             active_type = str(state.active_document_type or state.active_document.get("document_type", "")).upper()
 
             # If user explicitly specifies "in the invoice" / "from the invoice" and active doc is not invoice
@@ -927,12 +958,28 @@ class ConversationContextManager:
         if is_tender_query:
             return True
 
+        # Follow-up document / spreadsheet / reconciliation instruction check when an active document or reconciliation exists in session
+        if (
+            state.active_document
+            or getattr(state, "last_reconciliation_data", None)
+            or getattr(state, "last_multi_calc_data", None)
+        ) and re.search(
+            r"\b(explain\s+in\s+detail|in\s+detail|more\s+detail|simple\s+words|simpler|short\s+summary|"
+            r"concise\s+summary|important\s+issues|key\s+issues|main\s+issues|this\s+document|this\s+report|"
+            r"this\s+file|this\s+information|this\s+data|this\s+resume|this\s+invoice|this\s+agreement|"
+            r"this\s+letter|summarize|summary|dashboard|excel|export|compare|both\s+documents|all\s+uploaded|"
+            r"missing\s+records?|missing\s+transactions?|mismatches?|mismatched|both\s+totals?|combined\s+total|"
+            r"their\s+totals?|those\s+records?|differences?|reconcil)\b",
+            clean,
+        ):
+            return True
+
         # Guard 1: Standalone definitions, geography, or factual questions are NEVER follow-ups
         # Examples: "What is PHP?", "What is Python?", "What is the capital of Japan?", "Explain JWT"
         if re.match(r"^(what\s+is\s+(the\s+)?capital|who\s+is|who\s+was|where\s+is|when\s+did)\b", clean):
             return False
 
-        if re.match(r"^(what\s+is|what\s+are|define\s+|explain\s+|tell\s+me\s+about\s+)(?!.*(it|that|above|previous|this\s+file|this\s+doc|this\s+excel|this\s+pdf))", clean):
+        if re.match(r"^(what\s+is|what\s+are|define\s+|explain\s+|tell\s+me\s+about\s+)(?!.*(it|that|above|previous|this\s+file|this\s+doc|this\s+report|this\s+excel|this\s+pdf|this\s+information|important\s+issues|in\s+detail))", clean):
             if not any(k in clean for k in ["this code", "our project", "my project"]):
                 return False
 
@@ -943,6 +990,13 @@ class ConversationContextManager:
         # Guard 3: Standalone self-contained code fix: e.g. "Fix this Python code: print(hello)"
         if re.search(r"\bfix\s+this\s+(python|php|js|javascript|java|code)\s*[:\n]", clean) or ("```" in clean and "fix" in clean):
             return False
+
+        # Active Excel / spreadsheet session (Path B): keep analytical questions bound to uploaded spreadsheets
+        if active_doc_type in ("EXCEL", "SPREADSHEET") and not re.match(
+            r"^\s*(hi|hello|hey|thanks|thank\s+you|bye|good\s+(morning|afternoon|evening))\b[.!?\s]*$",
+            clean,
+        ):
+            return True
 
         # RULE 8 Check 1 & 2: References indicating follow-up or continuation
         # "it", "that", "this", "same", "again", "continue", "now", "previous", "above", etc.

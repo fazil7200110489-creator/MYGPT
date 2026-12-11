@@ -348,6 +348,13 @@ export interface ActionRoadmapData {
   timeline_summary: string
 }
 
+export interface DynamicUIBlock {
+  id: string
+  title: string
+  component: string
+  data: any
+}
+
 export interface MasterTenderReport {
   report_id: string
   timestamp: string
@@ -381,5 +388,13 @@ export interface MasterTenderReport {
   cache_hit?: boolean
   elapsed_seconds?: number
   processing_latency_breakdown?: Record<string, number>
+
+  coverage_register?: Array<Record<string, any>>
+  evaluation_award?: Record<string, any>
+  submission_checklist?: Array<Record<string, any>>
+  responsibility_split?: { bidder?: string[]; authority?: string[] }
+  financial_exposure_summary?: Record<string, any>
+  structured_contradictions?: Array<Record<string, any>>
+  dynamic_ui_blocks?: DynamicUIBlock[]
 }
 

@@ -1,4 +1,5 @@
 import React, { useState } from 'react'
+import { DynamicTenderSectionRenderer } from './DynamicTenderSectionRenderer'
 import {
   FileText,
   Clock,
@@ -29,6 +30,7 @@ import type {
 import { StatusBadge } from './StatusBadge'
 import { PdfEvidenceViewer } from './PdfEvidenceViewer'
 import {
+  normalizeDisplayText,
   exportDossierPrint,
   exportDossierHtml,
   exportDossierMarkdown,
@@ -70,7 +72,7 @@ export const formatTenderValue = (
   ) {
     return fallback
   }
-  return val.trim()
+  return normalizeDisplayText(val) || fallback
 }
 
 export const isDeadlinePassed = (deadlineStr?: string): boolean => {
@@ -113,7 +115,9 @@ export const TenderConsultantDashboard: React.FC<TenderConsultantDashboardProps>
   onNewAnalysis
 }) => {
   // Navigation State: 'all' or dimension ID 1..11
-  const [activeDimension, setActiveDimension] = useState<number | 'all'>('all')
+  const [activeDimension, setActiveDimension] = useState<number | 'all' | 'smart'>(
+    report?.dynamic_ui_blocks && report.dynamic_ui_blocks.length > 0 ? 'smart' : 'all'
+  )
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [exportMenuOpen, setExportMenuOpen] = useState(false)
 
@@ -546,6 +550,19 @@ export const TenderConsultantDashboard: React.FC<TenderConsultantDashboardProps>
               View All
             </button>
           </div>
+          {report?.dynamic_ui_blocks && report.dynamic_ui_blocks.length > 0 && (
+            <button
+              onClick={() => setActiveDimension('smart')}
+              className={`w-full flex items-center gap-2 px-3 py-2 mb-1 rounded-lg text-xs font-semibold transition-colors text-left ${
+                activeDimension === 'smart'
+                  ? 'bg-indigo-600 text-white shadow-2xs'
+                  : 'bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span>Smart Dynamic View</span>
+            </button>
+          )}
 
           <div className="space-y-0.5">
             {CANONICAL_DIMENSIONS.map(dim => {
@@ -571,6 +588,9 @@ export const TenderConsultantDashboard: React.FC<TenderConsultantDashboardProps>
 
         {/* Content Canvas */}
         <main className="flex-1 p-4 md:p-6 space-y-8 overflow-y-auto">
+          {activeDimension === 'smart' && report?.dynamic_ui_blocks && (
+            <DynamicTenderSectionRenderer blocks={report.dynamic_ui_blocks} />
+          )}
 
           {/* -------------------------------------------------------------- */}
           {/* DIMENSION 1: EXECUTIVE CONSULTANT BRIEFING                     */}
@@ -1060,14 +1080,14 @@ export const TenderConsultantDashboard: React.FC<TenderConsultantDashboardProps>
                             )}
                           </td>
                           <td className="p-2.5 align-top text-slate-800 leading-normal">
-                            {c.department_requirement}
+                            {normalizeDisplayText(c.department_requirement)}
                             {c.disqualification_effect && (
                               <div className="text-[11px] text-rose-600 mt-0.5">
-                                ⚠️ Disqualification: {c.disqualification_effect}
+                                ⚠️ Disqualification: {normalizeDisplayText(c.disqualification_effect)}
                               </div>
                             )}
                           </td>
-                          <td className="p-2.5 align-top text-slate-600">{c.supporting_document_required}</td>
+                          <td className="p-2.5 align-top text-slate-600">{normalizeDisplayText(c.supporting_document_required)}</td>
                           <td className="p-2.5 align-top text-center">
                             <button
                               onClick={() =>
@@ -1266,12 +1286,12 @@ export const TenderConsultantDashboard: React.FC<TenderConsultantDashboardProps>
                       filteredSpecs.map((item: any, idx: number) => (
                         <tr key={idx} className="hover:bg-slate-50/60">
                           <td className="p-2.5 text-center font-mono text-slate-400">{idx + 1}</td>
-                          <td className="p-2.5 align-top font-bold text-slate-900">{item.item_name}</td>
+                          <td className="p-2.5 align-top font-bold text-slate-900">{normalizeDisplayText(item.item_name)}</td>
                           <td className="p-2.5 align-top text-center font-mono font-semibold text-slate-800">
                             {item.required_quantity || '1'}
                           </td>
                           <td className="p-2.5 align-top text-slate-700 leading-relaxed">
-                            {item.technical_specifications}
+                            {normalizeDisplayText(item.technical_specifications)}
                           </td>
                           <td className="p-2.5 align-top text-slate-600 text-[11px]">
                             {item.mandatory_standards || item.oem_brand_model_mentioned || 'Standard industry'}
